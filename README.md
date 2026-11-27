@@ -20,13 +20,14 @@ shrimp auth logout cloudflare
 
 Shrimp stores its own configuration in `$XDG_CONFIG_HOME/shrimp` (or `~/.config/shrimp`; override with `SHRIMP_CONFIG_DIR`). Files are written atomically with owner-only permissions (0700 directory, 0600 file). Cloudflare tokens remain under Wrangler's control; Shrimp stores only the selected account ID. Install Wrangler separately (`npm install -g wrangler`) and authenticate through its supported login flow.
 
-**Current limitations:** GitHub App Manifest registration and Sign in with ChatGPT are intentionally not implemented in this initial CLI foundation. The CLI returns explicit unsupported-flow errors; it does not substitute GitHub PATs or OpenAI API keys. ChatGPT OAuth must be implemented against the official SIWC integration and Pi's supported OAuth APIs, with an independent Shrimp profile; no real OpenAI or GitHub flow is claimed verified. Cloudflare behavior depends on Wrangler's `whoami --json` output and is not claimed verified against a live account. No credentials are needed for tests.
+**Current limitations:** Sign in with ChatGPT is not implemented. The CLI does not substitute GitHub PATs or OpenAI API keys. GitHub App registration uses the official Manifest flow and Octokit's GitHub App SDK; the app is private, asks only for the listed repo permissions, and disables webhooks. Cloudflare behavior depends on Wrangler's `whoami --json` output and is not claimed verified against a live account. GitHub and Cloudflare flows have not been tested against real accounts; no credentials are needed for automated tests.
 
 ## Manual validation
 
-1. Install Wrangler and run `shrimp auth login cloudflare`; complete browser login, select an account, then check `shrimp auth status`.
-2. Confirm `shrimp auth logout cloudflare` reports local removal and leaves Wrangler's login intact.
-3. Run `shrimp init` again to verify validated steps are skipped. GitHub and ChatGPT flows remain blocked as described above.
+1. Run `shrimp auth login github`; the local loopback callback opens the official GitHub Manifest registration flow. Register the private app, install it on selected repositories, then return to the terminal for repository access validation. Confirm `shrimp auth status` does not expose secrets.
+2. Confirm `shrimp auth logout github` reports local removal and does not claim to revoke or delete the GitHub App. Reauthenticate to verify an existing valid app is reused.
+3. Install Wrangler and run `shrimp auth login cloudflare`; complete browser login, select an account, and verify `shrimp auth status`. Logout removes Shrimp's account selection only.
+4. `shrimp auth login openai` currently reports the unsupported SIWC flow; API-key fallback is deliberately disabled.
 
 ## Development
 

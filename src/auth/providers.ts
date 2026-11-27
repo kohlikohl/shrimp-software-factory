@@ -4,11 +4,8 @@ import type { AuthProvider, AuthStatus, ProviderId } from './types.js';
 import type { CredentialStore } from '../storage.js';
 
 export class UnsupportedProvider implements AuthProvider {
-  constructor(readonly id: 'github' | 'openai') {}
-  async authenticate(): Promise<never> {
-    if (this.id === 'github') throw new Error('GitHub App Manifest setup is not yet supported. Shrimp will not substitute a personal access token.');
-    throw new Error('ChatGPT subscription sign-in is not yet supported. Shrimp will not fall back to an API key.');
-  }
+  constructor(readonly id: 'openai') {}
+  async authenticate(): Promise<never> { throw new Error('ChatGPT subscription sign-in is not yet supported. Shrimp will not fall back to an API key.'); }
   async validate() { return false; }
   async status(): Promise<AuthStatus> { return { provider: this.id, authenticated: false, detail: 'Not configured' }; }
   async logout() {}

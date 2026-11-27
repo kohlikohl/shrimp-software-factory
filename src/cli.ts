@@ -3,10 +3,11 @@ import { Command } from 'commander';
 import { confirm } from '@inquirer/prompts';
 import { FileCredentialStore } from './storage.js';
 import { CloudflareProvider, providerId, UnsupportedProvider } from './auth/providers.js';
+import { GitHubProvider } from './auth/github.js';
 import type { AuthProvider, ProviderId } from './auth/types.js';
 
 const store = new FileCredentialStore();
-const providers: Record<ProviderId, AuthProvider> = { github: new UnsupportedProvider('github'), openai: new UnsupportedProvider('openai'), cloudflare: new CloudflareProvider(store) };
+const providers: Record<ProviderId, AuthProvider> = { github: new GitHubProvider(store), openai: new UnsupportedProvider('openai'), cloudflare: new CloudflareProvider(store) };
 const program = new Command();
 program.name('shrimp').description('Self-hosted software factory authentication CLI').version('0.1.0');
 program.command('init').description('Authenticate required integrations').action(async () => {
