@@ -1,0 +1,12 @@
+{
+  "name": "shrimp-software-factory",
+  "version": "0.1.0",
+  "description": "Self-hosted software factory CLI",
+  "type": "module",
+  "bin": { "shrimp": "dist/cli.js" },
+  "files": ["dist"],
+  "scripts": { "build": "tsc -p tsconfig.json", "test": "node --test", "typecheck": "tsc --noEmit", "lint": "tsc --noEmit" },
+  "dependencies": { "@inquirer/prompts": "^7.5.0", "commander": "^14.0.0", "open": "^10.1.0" },
+  "devDependencies": { "@types/node": "^22.15.0", "typescript": "^5.8.3" },
+  "engines": { "node": ">=20" }
+}
