@@ -19,10 +19,13 @@
     "@inquirer/prompts": "^7.5.0",
     "@octokit/app": "^16.1.4",
     "commander": "^14.0.0",
-    "open": "^10.1.0"
+    "jose": "^6.2.18",
+    "open": "^10.1.0",
+    "proper-lockfile": "^4.1.2"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
+    "@types/proper-lockfile": "^4.1.4",
     "typescript": "^5.8.3"
   },
   "engines": {
