@@ -1,6 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { callbackServer } from '../dist/auth/github.js';
+import { callbackServer, createGitHubManifest } from '../dist/auth/github.js';
+
+test('GitHub registration submits least-privilege permissions and an enabled Issues webhook', async () => {
+  const manifest = createGitHubManifest();
+  const callback = await callbackServer('manifest-state', manifest);
+  try {
+    const response = await fetch(`${callback.url}/start`);
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    const serialized = html.match(/name="manifest" value="([^"]+)"/)[1];
+    const submitted = JSON.parse(serialized.replaceAll('&lt;', '<').replaceAll('&quot;', '"').replaceAll('&amp;', '&'));
+    assert.deepEqual(submitted.default_permissions, { metadata: 'read', issues: 'write', contents: 'read' });
+    assert.deepEqual(submitted.default_events, ['issues']);
+    assert.equal(submitted.public, false);
+    assert.equal(submitted.hook_attributes.active, true);
+    assert.equal(new URL(submitted.hook_attributes.url).hostname, 'localhost.invalid');
+    assert.equal(submitted.redirect_url, `${callback.url}/callback`);
+    // Callback URLs must not leak into subsequent registrations.
+    assert.equal(createGitHubManifest().redirect_url, undefined);
+  } finally { callback.server.close(); }
+});
 
 test('GitHub manifest callback rejects invalid state and never accepts its code', async () => {
   const callback = await callbackServer('expected-state', {});

@@ -176,7 +176,9 @@ test('onboarding activation decline is resumable and a confirmed deployment skip
       getInstallationOctokit: async () => client,
     };
     const initOptions = { ...options, app, cwd, log: () => {}, confirmWebhook: async settings => {
-      assert.equal(settings, 'https://github.com/settings/apps/shrimp-test'); confirmations++;
+      assert.equal(settings, 'https://github.com/settings/apps/shrimp-test');
+      assert.equal(hookUrl, `${url}/webhooks/github`, 'activation is confirmed only after replacing the placeholder');
+      confirmations++;
       throw new Error('Webhook activation declined');
     } };
     await assert.rejects(onboard(store, repository, initOptions), /activation declined/);
@@ -225,6 +227,10 @@ test('GitHub chooses repository-specific installation and provides manual missin
   await assert.rejects(prepareGitHub(app, credentials, repository), error => {
     assert.match(error.message, /^GitHub App setup is incomplete for owner\/repo\./);
     assert.match(error.message, /Missing requirements:\n  • Issues event subscription\n\nTo fix:/);
+    assert.match(error.message, /General settings:\n     https:\/\/github.com\/settings\/apps\/shrimp-test\n     Under Webhook, check Active and save changes/);
+    assert.match(error.message, /GitHub hides event subscriptions when the webhook is inactive/);
+    assert.ok(error.message.indexOf('check Active') < error.message.indexOf('Permissions & events'));
+    assert.ok(error.message.indexOf('check Active') < error.message.indexOf('Subscribe to events, select Issues'));
     assert.match(error.message, new RegExp(`https://github.com/settings/apps/${credentials.slug}/permissions`));
     assert.match(error.message, /Issues → Read and write/);
     assert.match(error.message, /Contents → Read-only/);

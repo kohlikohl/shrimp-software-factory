@@ -39,9 +39,14 @@ export async function prepareGitHub(app: GitHubApp, credentials: GitHubCredentia
       ...missing.map(requirement => `  • ${requirement}`),
       '',
       'To fix:',
-      '  1. Open the App permissions and events settings:',
+      '  1. Open the App General settings:',
+      `     ${settings}`,
+      '     Under Webhook, check Active and save changes.',
+      '     GitHub hides event subscriptions when the webhook is inactive.',
+      '     During initial setup, deliveries to the placeholder URL may fail until shrimp init configures the deployed endpoint.',
+      '  2. Open Permissions & events:',
       `     ${settings}/permissions`,
-      '  2. Under Repository permissions, set:',
+      '     Under Repository permissions, set:',
       '     Issues → Read and write',
       '     Contents → Read-only (Read and write is also accepted)',
       '  3. Under Subscribe to events, select Issues, then save changes.',
@@ -70,7 +75,7 @@ export async function configureWebhook(app: GitHubApp, credentials: GitHubCreden
     throw new Error(`The GitHub App already sends webhooks to ${describeWebhook(hook.url)}. Refusing to replace another deployment. Use a separate App or explicitly update its webhook URL in GitHub settings.`);
   }
   try { await app.octokit.request('PATCH /app/hook/config', { url, content_type: 'json', insecure_ssl: '0', secret: credentials.webhookSecret }); }
-  catch { throw new Error(`Could not configure the App webhook. Set ${url} and JSON content type at https://github.com/settings/apps/${credentials.slug}, enable the webhook, retain the original webhook secret, and rerun shrimp init.`); }
+  catch { throw new Error(`Could not configure the App webhook. Set ${url} and JSON content type at https://github.com/settings/apps/${credentials.slug} under General settings > Webhook, check Active and save, retain the original webhook secret, and rerun shrimp init.`); }
 }
 export async function configureRepository(client: GitHubClient, repository: Repository, cwd: string) {
   const { owner, repo } = repository;

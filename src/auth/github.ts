@@ -8,7 +8,21 @@ import type { CredentialStore } from '../storage.js';
 
 export type GitHubCredentials = { appId: number; privateKey: string; webhookSecret: string; slug: string };
 type ManifestResponse = { id: number; pem: string; webhook_secret: string; slug: string; html_url: string };
-const permissions = { metadata: 'read', issues: 'write', contents: 'read' };
+export function createGitHubManifest() {
+  return {
+    name: 'Shrimp Software Factory',
+    url: 'https://github.com',
+    description: 'Private GitHub App for Shrimp Software Factory',
+    public: false,
+    // Keep hooks enabled so GitHub applies the Issues subscription at creation.
+    // The reserved .invalid domain cannot receive deliveries before init deploys
+    // the real endpoint. Early ping/events may fail; init still confirms Active
+    // only after replacing this placeholder with the healthy deployment URL.
+    hook_attributes: { url: 'https://localhost.invalid/shrimp-webhook-disabled', active: true },
+    default_permissions: { metadata: 'read', issues: 'write', contents: 'read' },
+    default_events: ['issues'],
+  };
+}
 
 export function callbackServer(state: string, manifest: Record<string, unknown>): Promise<{ server: Server; url: string; result: Promise<string> }> {
   return new Promise((resolve, reject) => {
@@ -65,7 +79,7 @@ export class GitHubProvider implements AuthProvider {
     let current = await this.app();
     if (!current) {
       const state = randomBytes(32).toString('hex');
-      const local = await callbackServer(state, { name: 'Shrimp Software Factory', url: 'https://github.com', description: 'Private GitHub App for Shrimp Software Factory', public: false, hook_attributes: { url: 'https://localhost.invalid/shrimp-webhook-disabled', active: false }, default_permissions: permissions, default_events: ['issues'] });
+      const local = await callbackServer(state, createGitHubManifest());
       const timer = setTimeout(() => local.server.close(), 10 * 60_000);
       let timeout: NodeJS.Timeout | undefined;
       try {

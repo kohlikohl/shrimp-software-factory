@@ -33,12 +33,12 @@ export async function onboard(store: CredentialStore, repository: Repository, op
   await configureWebhook(app, credentials, webhookUrl);
   if (state.webhookConfirmedUrl !== webhookUrl) {
     const settingsUrl = `https://github.com/settings/apps/${credentials.slug}`;
-    log(`Webhook endpoint configured: ${webhookUrl}\nGitHub does not expose webhook activation through its App API. Enable “Active” in the App settings to finish setup.`);
+    log(`Webhook endpoint configured: ${webhookUrl}\nGitHub does not expose webhook activation through its App API. In General settings > Webhook, check “Active” and save to finish setup.`);
     if (options.confirmWebhook) await options.confirmWebhook(settingsUrl);
     else {
       await open(settingsUrl);
-      if (!await confirm({ message: 'Is the App webhook marked Active and saved in GitHub settings?', default: false })) {
-        throw new Error('Webhook activation is required. Enable Active in GitHub App settings, then rerun shrimp init to resume.');
+      if (!await confirm({ message: 'Is Active checked and saved under General settings > Webhook?', default: false })) {
+        throw new Error('Webhook activation is required. Check Active under General settings > Webhook in GitHub App settings and save, then rerun shrimp init to resume.');
       }
     }
     await saveDeployment(store, state, { webhookConfirmedUrl: webhookUrl });
