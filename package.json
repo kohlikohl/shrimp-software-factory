@@ -7,11 +7,13 @@
     "shrimp": "dist/cli.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "schemas"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "test": "node --test",
+    "build": "node scripts/build.mjs",
+    "test": "npm run build && node --test",
+    "prepack": "npm run build",
     "typecheck": "tsc --noEmit",
     "lint": "tsc --noEmit"
   },
@@ -21,14 +23,19 @@
     "commander": "^14.0.0",
     "jose": "^6.2.18",
     "open": "^10.1.0",
-    "proper-lockfile": "^4.1.2"
+    "proper-lockfile": "^4.1.2",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261129.1",
     "@types/node": "^22.15.0",
     "@types/proper-lockfile": "^4.1.4",
-    "typescript": "^5.8.3"
+    "esbuild": "^0.28.2",
+    "miniflare": "^5.20261127.0-beta",
+    "typescript": "^5.8.3",
+    "wrangler": "^4.169.0"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.12"
   }
 }

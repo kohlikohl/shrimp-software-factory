@@ -1,0 +1,131 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHmac, generateKeyPairSync } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
+import { wranglerConfig } from '../dist/init/cloudflare.js';
+import { DEFAULT_FACTORY_YAML, parseConfig } from '../dist/runtime/config.js';
+import { admit, createRun } from '../dist/runtime/store.js';
+
+// Real workerd, Queue binding, D1 SQL, and the production Wrangler bundle.
+// No live Cloudflare account or GitHub network requests are used.
+test('production Worker bundle validates signed intake and D1 atomically admits runs in local workerd', { timeout: 60000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'shrimp-workerd-test-'));
+  let mf;
+  try {
+    const id = 'shrimp-000000000000000000000000';
+    const config = wranglerConfig({ id, accountId: '0'.repeat(32), appId: 1, databaseId: '00000000-0000-0000-0000-000000000000' });
+    await writeFile(join(dir, 'wrangler.json'), JSON.stringify(config));
+    execFileSync(process.execPath, [resolve('node_modules/wrangler/bin/wrangler.js'), 'deploy', '--dry-run', '--config', join(dir, 'wrangler.json'), '--outdir', join(dir, 'bundle')], {
+      env: { ...process.env, WRANGLER_SEND_METRICS: 'false' }, stdio: 'pipe', timeout: 30000,
+    });
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
+    const comments = [];
+    const labelCalls = [];
+    const githubCalls = [];
+    let loseFirstCommentResponse = true;
+    let runtimeYaml = DEFAULT_FACTORY_YAML;
+    mf = new Miniflare(convertV4MiniflareOptions({
+      modules: true, script: await readFile(join(dir, 'bundle', 'worker.js'), 'utf8'), compatibilityDate: '2026-04-01',
+      bindings: { GITHUB_WEBHOOK_SECRET: 'test-secret', GITHUB_APP_ID: '1', GITHUB_PRIVATE_KEY: privateKey, DEPLOYMENT_ID: id },
+      outboundService: async request => {
+        const url = new URL(request.url);
+        githubCalls.push(`${request.method} ${url.pathname}`);
+        assert.equal(url.origin, 'https://api.github.com');
+        if (url.pathname.endsWith('/access_tokens')) return Response.json({ token: 'ephemeral-test-token', expires_at: new Date(Date.now() + 3600000).toISOString() });
+        if (url.pathname === '/repos/owner/repo') return Response.json({ id: 1, default_branch: 'main' });
+        if (url.pathname.endsWith('/contents/factory.yaml')) return Response.json({ type: 'file', encoding: 'base64', content: Buffer.from(runtimeYaml).toString('base64'), size: Buffer.byteLength(runtimeYaml) });
+        if (url.pathname.endsWith('/comments')) {
+          if (request.method === 'POST') {
+            const comment = await request.json();
+            comments.push({ ...comment, user: { type: 'Bot' } });
+            // GitHub persisted the comment, but the response was lost/failed.
+            if (loseFirstCommentResponse) { loseFirstCommentResponse = false; return new Response(null, { status: 503 }); }
+            return Response.json({ id: comments.length });
+          }
+          return Response.json(comments);
+        }
+        if (url.pathname.includes('/labels')) {
+          const body = request.method === 'POST' ? await request.json() : undefined;
+          labelCalls.push({ path: url.pathname, method: request.method, body });
+          if (url.pathname.includes('/issues/4/') && body?.labels?.includes('shrimp:in-progress')) return new Response(null, { status: 403 });
+          return Response.json([]);
+        }
+        if (/\/issues\/\d+$/.test(url.pathname)) return Response.json({ state: 'open', labels: [{ name: 'shrimp:ready' }] });
+        throw new Error(`Unexpected mocked GitHub endpoint ${url.pathname}`);
+      },
+      d1Databases: ['DB'], queueProducers: { EVENTS: 'events' },
+      workflows: { FACTORY_WORKFLOW: { name: 'factory', className: 'FactoryWorkflow' } },
+    }));
+    const db = await mf.getD1Database('DB');
+    const sql = (await readFile('src/runtime/migrations/0001_runtime.sql', 'utf8')).replace(/--[^\n]*/g, '');
+    await db.batch(sql.split(';').map(s => s.trim()).filter(Boolean).map(s => db.prepare(s)));
+    await db.prepare("INSERT INTO repositories(repository_id, installation_id, owner, name) VALUES (1, 2, 'owner', 'repo')").run();
+    const health = await (await mf.dispatchFetch('https://shrimp.test/health')).json();
+    assert.equal(health.ok, true);
+    assert.equal(health.deploymentId, id);
+    const body = JSON.stringify({ action: 'labeled', installation: { id: 2 }, repository: { id: 1 }, issue: { number: 3 }, label: { name: 'shrimp:ready' } });
+    const headers = {
+      'x-github-event': 'issues', 'x-github-delivery': 'real-workerd-delivery',
+      'x-hub-signature-256': `sha256=${createHmac('sha256', 'test-secret').update(body).digest('hex')}`,
+    };
+    assert.equal((await mf.dispatchFetch('https://shrimp.test/webhooks/github', { method: 'POST', headers, body })).status, 202);
+    assert.equal((await mf.dispatchFetch('https://shrimp.test/webhooks/github', { method: 'POST', headers, body })).status, 202);
+    assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM deliveries').first()).n, 1);
+    assert.equal((await db.prepare('SELECT status FROM deliveries').first()).status, 'queued');
+    assert.equal((await mf.dispatchFetch('https://shrimp.test/webhooks/github', { method: 'POST', body })).status, 401);
+    const unregistered = body.replace('"id":1', '"id":99');
+    assert.equal((await mf.dispatchFetch('https://shrimp.test/webhooks/github', {
+      method: 'POST', body: unregistered,
+      headers: { ...headers, 'x-hub-signature-256': `sha256=${createHmac('sha256', 'test-secret').update(unregistered).digest('hex')}` },
+    })).status, 403);
+    const configValue = parseConfig(DEFAULT_FACTORY_YAML.replace('maxRetries: 3', 'maxRetries: 0'));
+    const env = { DB: db };
+    const first = await createRun(env, { delivery_id: 'real-workerd-delivery', repository_id: 1, issue_number: 3 }, configValue);
+    await db.prepare("INSERT INTO deliveries(delivery_id,repository_id,issue_number,event_type,created_at) VALUES ('second-delivery',1,4,'issues',?)").bind(Date.now()).run();
+    const second = await createRun(env, { delivery_id: 'second-delivery', repository_id: 1, issue_number: 4 }, configValue);
+    const admitted = await Promise.all([admit(env, first), admit(env, second)]);
+    assert.equal(admitted.filter(Boolean).length, 1);
+    assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM runs WHERE status='pending'").first()).n, 1);
+    // Execute the actual Cloudflare Workflow class, not a mocked step implementation.
+    const admittedId = admitted[0] ? first : second;
+    const bindings = await mf.getBindings();
+    const instance = await bindings.FACTORY_WORKFLOW.create({ id: admittedId, params: { runId: admittedId } });
+    let workflowStatus;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      workflowStatus = await instance.status();
+      if (['complete', 'errored', 'terminated'].includes(workflowStatus.status)) break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.equal(workflowStatus.status, 'complete', JSON.stringify({ workflowStatus, githubCalls, runs: await db.prepare('SELECT run_id,status,error FROM runs').all() }));
+    assert.equal((await db.prepare('SELECT status FROM runs WHERE run_id = ?').bind(admittedId).first()).status, 'completed');
+    assert.equal(comments.length, 1);
+    assert.equal(githubCalls.filter(call => call === 'POST /repos/owner/repo/issues/3/comments').length, 1);
+    assert.match(comments[0].body, /Workflow initialized successfully/);
+    assert.equal(labelCalls.filter(call => call.method === 'POST').length, 1);
+    assert.equal(labelCalls.filter(call => call.method === 'DELETE').length, 1);
+    assert.equal(labelCalls.some(call => /shrimp%3A(?:done|review)/.test(call.path)), false);
+    // A terminal GitHub failure must persist failure and clean up with the real Workflow engine.
+    runtimeYaml = DEFAULT_FACTORY_YAML.replace('maxRetries: 3', 'maxRetries: 0');
+    assert.equal(await admit(env, second), true);
+    const failedInstance = await bindings.FACTORY_WORKFLOW.create({ id: second, params: { runId: second } });
+    for (let attempt = 0; attempt < 100; attempt++) {
+      workflowStatus = await failedInstance.status();
+      if (['complete', 'errored', 'terminated'].includes(workflowStatus.status)) break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.equal(workflowStatus.status, 'errored');
+    const failure = await db.prepare('SELECT status,error,cleanup_pending FROM runs WHERE run_id = ?').bind(second).first();
+    assert.equal(failure.status, 'failed');
+    assert.equal(failure.error, 'workflow_step_failed');
+    assert.equal(failure.cleanup_pending, 0);
+    assert.equal(labelCalls.some(call => call.body?.labels?.includes('shrimp:failed')), true);
+    assert.equal(labelCalls.some(call => call.body?.labels?.some(label => ['shrimp:done', 'shrimp:review'].includes(label))), false);
+  } finally {
+    if (mf) await mf.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

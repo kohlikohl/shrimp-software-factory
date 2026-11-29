@@ -2,7 +2,8 @@
 import { Command } from 'commander';
 import { confirm } from '@inquirer/prompts';
 import { FileCredentialStore } from './storage.js';
-import { CloudflareProvider, providerId, UnsupportedProvider } from './auth/providers.js';
+import { CloudflareProvider, providerId } from './auth/providers.js';
+import { detectRepository, onboard } from './init/index.js';
 import { GitHubProvider } from './auth/github.js';
 import { OpenAIProvider } from './auth/openai.js';
 import type { AuthProvider, ProviderId } from './auth/types.js';
@@ -10,8 +11,9 @@ import type { AuthProvider, ProviderId } from './auth/types.js';
 const store = new FileCredentialStore();
 const providers: Record<ProviderId, AuthProvider> = { github: new GitHubProvider(store), openai: new OpenAIProvider(store), cloudflare: new CloudflareProvider(store) };
 const program = new Command();
-program.name('shrimp').description('Self-hosted software factory authentication CLI').version('0.1.0');
-program.command('init').description('Authenticate required integrations').action(async () => {
+program.name('shrimp').description('Self-hosted event-driven software factory').version('0.1.0');
+program.command('init').description('Authenticate integrations and deploy your software factory').action(async () => {
+  const repository = await detectRepository(process.cwd());
   console.log('\n🦐 Welcome to Shrimp Software Factory\n');
   const steps: ProviderId[] = ['github', 'openai', 'cloudflare'];
   for (let i = 0; i < steps.length; i++) {
@@ -21,7 +23,7 @@ program.command('init').description('Authenticate required integrations').action
     try { await provider.authenticate(); if (!await provider.validate()) throw new Error('Credential validation failed.'); console.log('  ✓ Authentication validated\n'); }
     catch (error) { if (error instanceof Error && error.name === 'ExitPromptError') { console.log('\nAuthentication cancelled. Run `shrimp init` to resume.'); return; } throw error; }
   }
-  console.log('Authentication complete.\nShrimp is ready for infrastructure provisioning.');
+  await onboard(store, repository);
 });
 const auth = program.command('auth').description('Manage provider authentication');
 auth.command('status').description('Show authentication status').action(async () => { for (const id of ['github', 'openai', 'cloudflare'] as ProviderId[]) { const s = await providers[id].status(); console.log(`${id}: ${s.authenticated ? 'authenticated' : 'not authenticated'}${s.detail ? ` (${s.detail})` : ''}`); } });

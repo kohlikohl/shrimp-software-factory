@@ -16,7 +16,7 @@ const path = require('node:path');
 const dir = __dirname;
 const args = process.argv.slice(2);
 fs.appendFileSync(path.join(dir, 'calls'), JSON.stringify(args) + '\\n');
-if (args[0] !== '--yes' || args[1] !== 'wrangler@4') process.exit(9);
+if (args[0] !== '--yes' || args[1] !== 'wrangler@4.169.0') process.exit(9);
 if (args[2] === 'login') {
   if (fs.existsSync(path.join(dir, 'fail'))) process.exit(1);
   fs.writeFileSync(path.join(dir, 'authenticated'), '');
@@ -48,10 +48,10 @@ test('Cloudflare first-run login installs Wrangler without an npm prompt and sav
     assert.equal(await provider.validate(), true);
     const calls = (await readFile(join(dir, 'calls'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
     assert.deepEqual(calls, [
-      ['--yes', 'wrangler@4', 'whoami', '--json'],
-      ['--yes', 'wrangler@4', 'login'],
-      ['--yes', 'wrangler@4', 'whoami', '--json'],
-      ['--yes', 'wrangler@4', 'whoami', '--json'],
+      ['--yes', 'wrangler@4.169.0', 'whoami', '--json'],
+      ['--yes', 'wrangler@4.169.0', 'login'],
+      ['--yes', 'wrangler@4.169.0', 'whoami', '--json'],
+      ['--yes', 'wrangler@4.169.0', 'whoami', '--json'],
     ]);
   });
 });
@@ -61,6 +61,15 @@ test('Cloudflare login failure does not save an account', async () => {
     await writeFile(join(dir, 'fail'), '');
     await assert.rejects(provider.authenticate(), /Wrangler login failed/);
     assert.equal(records.cloudflare, undefined);
+  });
+});
+
+test('Cloudflare reuses an existing Wrangler login before Shrimp has an account selection', async () => {
+  await fixture(async ({ dir, records, provider }) => {
+    await writeFile(join(dir, 'authenticated'), '');
+    await provider.authenticate();
+    assert.equal(records.cloudflare.config.accountId, 'account-123');
+    assert.doesNotMatch(await readFile(join(dir, 'calls'), 'utf8'), /login/);
   });
 });
 

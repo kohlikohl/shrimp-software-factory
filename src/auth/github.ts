@@ -6,9 +6,9 @@ import { input, select } from '@inquirer/prompts';
 import type { AuthProvider, AuthStatus } from './types.js';
 import type { CredentialStore } from '../storage.js';
 
-type GitHubCredentials = { appId: number; privateKey: string; webhookSecret: string; slug: string };
+export type GitHubCredentials = { appId: number; privateKey: string; webhookSecret: string; slug: string };
 type ManifestResponse = { id: number; pem: string; webhook_secret: string; slug: string; html_url: string };
-const permissions = { metadata: 'read', issues: 'write', contents: 'write', pull_requests: 'write', checks: 'write' };
+const permissions = { metadata: 'read', issues: 'write', contents: 'read' };
 
 export function callbackServer(state: string, manifest: Record<string, unknown>): Promise<{ server: Server; url: string; result: Promise<string> }> {
   return new Promise((resolve, reject) => {
@@ -65,7 +65,7 @@ export class GitHubProvider implements AuthProvider {
     let current = await this.app();
     if (!current) {
       const state = randomBytes(32).toString('hex');
-      const local = await callbackServer(state, { name: 'Shrimp Software Factory', url: 'https://github.com', description: 'Private GitHub App for Shrimp Software Factory', public: false, hook_attributes: { url: 'https://localhost.invalid/shrimp-webhook-disabled', active: false }, default_permissions: permissions, default_events: [] });
+      const local = await callbackServer(state, { name: 'Shrimp Software Factory', url: 'https://github.com', description: 'Private GitHub App for Shrimp Software Factory', public: false, hook_attributes: { url: 'https://localhost.invalid/shrimp-webhook-disabled', active: false }, default_permissions: permissions, default_events: ['issues'] });
       const timer = setTimeout(() => local.server.close(), 10 * 60_000);
       let timeout: NodeJS.Timeout | undefined;
       try {

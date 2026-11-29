@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:shrimp:factory:v1",
+  "title": "Shrimp factory configuration v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "triggers", "execution", "workflow", "approval"],
+  "properties": {
+    "version": { "const": 1 },
+    "triggers": {
+      "type": "object", "additionalProperties": false, "required": ["issues"],
+      "properties": {
+        "issues": {
+          "type": "object", "additionalProperties": false, "required": ["enabled", "label"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "label": {
+              "type": "string", "minLength": 1, "maxLength": 50,
+              "pattern": "^(?=.*\\S)[^\\r\\n\\u0000]+$",
+              "not": { "pattern": "^[sS][hH][rR][iI][mM][pP]:(?:[iI][nN]-[pP][rR][oO][gG][rR][eE][sS][sS]|[rR][eE][vV][iI][eE][wW]|[bB][lL][oO][cC][kK][eE][dD]|[fF][aA][iI][lL][eE][dD]|[dD][oO][nN][eE])$" }
+            }
+          }
+        }
+      }
+    },
+    "execution": {
+      "type": "object", "additionalProperties": false, "required": ["maxConcurrentRuns", "maxRetries"],
+      "properties": {
+        "maxConcurrentRuns": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "maxRetries": { "type": "integer", "minimum": 0, "maximum": 10 }
+      }
+    },
+    "workflow": {
+      "type": "object", "additionalProperties": false, "required": ["preset"],
+      "properties": { "preset": { "const": "issue-to-pr" } }
+    },
+    "approval": {
+      "type": "object", "additionalProperties": false, "required": ["merge"],
+      "properties": { "merge": { "const": "manual" } }
+    }
+  }
+}
