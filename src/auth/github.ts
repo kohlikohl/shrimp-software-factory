@@ -6,19 +6,19 @@ import { input, select } from '@inquirer/prompts';
 import type { AuthProvider, AuthStatus } from './types.js';
 import type { CredentialStore } from '../storage.js';
 
-export type GitHubCredentials = { appId: number; privateKey: string; webhookSecret: string; slug: string };
+export type GitHubCredentials = { appId: number; privateKey: string; webhookSecret: string; slug: string; manifestWebhookUrl?: string };
 type ManifestResponse = { id: number; pem: string; webhook_secret: string; slug: string; html_url: string };
-export function createGitHubManifest() {
+export function createGitHubManifest(webhookUrl: string) {
+  let url: URL;
+  try { url = new URL(webhookUrl); } catch { throw new Error('Run `shrimp init` to deploy an HTTPS webhook before creating a GitHub App.'); }
+  if (url.protocol !== 'https:' || url.username || url.password || url.hostname.endsWith('.invalid') || url.hostname === 'localhost') throw new Error('A real HTTPS webhook URL is required. Run `shrimp init`.');
   return {
     name: 'Shrimp Software Factory',
     url: 'https://github.com',
     description: 'Private GitHub App for Shrimp Software Factory',
     public: false,
-    // Keep hooks enabled so GitHub applies the Issues subscription at creation.
-    // The reserved .invalid domain cannot receive deliveries before init deploys
-    // the real endpoint. Early ping/events may fail; init still confirms Active
-    // only after replacing this placeholder with the healthy deployment URL.
-    hook_attributes: { url: 'https://localhost.invalid/shrimp-webhook-disabled', active: true },
+    // Infrastructure is healthy first; early ping may fail until App secrets are uploaded.
+    hook_attributes: { url: webhookUrl, active: true },
     default_permissions: { metadata: 'read', issues: 'write', contents: 'read' },
     default_events: ['issues'],
   };
@@ -57,14 +57,22 @@ export function callbackServer(state: string, manifest: Record<string, unknown>)
   });
 }
 
+export interface GitHubAuthOptions {
+  open?: (url: string) => Promise<unknown>;
+  input?: typeof input;
+  select?: typeof select;
+  fetch?: typeof fetch;
+  createApp?: (credentials: GitHubCredentials) => App;
+}
 export class GitHubProvider implements AuthProvider {
   readonly id = 'github' as const;
-  constructor(private store: CredentialStore) {}
+  constructor(private store: CredentialStore, private options: GitHubAuthOptions = {}) {}
+  private createApp(credentials: GitHubCredentials) { return this.options.createApp?.(credentials) ?? new App({ appId: credentials.appId, privateKey: credentials.privateKey }); }
   private async app() {
     const record = await this.store.get(this.id);
     const c = record?.credentials as GitHubCredentials | undefined;
     if (!c?.appId || !c.privateKey || !c.webhookSecret) return undefined;
-    return { app: new App({ appId: c.appId, privateKey: c.privateKey }), credentials: c, installationId: record?.config?.installationId as number | undefined };
+    return { app: this.createApp(c), credentials: c, installationId: record?.config?.installationId as number | undefined };
   }
   async validate(): Promise<boolean> {
     try {
@@ -75,38 +83,40 @@ export class GitHubProvider implements AuthProvider {
     } catch { return false; }
   }
   async status(): Promise<AuthStatus> { const authenticated = await this.validate(); return { provider: this.id, authenticated, detail: authenticated ? 'GitHub App installation verified' : 'GitHub App not fully installed or access needs attention' }; }
-  async authenticate(): Promise<void> {
+  async authenticate(options: { force?: boolean; webhookUrl?: string } = {}): Promise<void> {
     let current = await this.app();
     if (!current) {
+      if (!options.webhookUrl) throw new Error('Run `shrimp init` to deploy the webhook before creating a GitHub App. Existing Apps can still resume with `shrimp auth login github`.');
+      const manifest = createGitHubManifest(options.webhookUrl);
       const state = randomBytes(32).toString('hex');
-      const local = await callbackServer(state, createGitHubManifest());
+      const local = await callbackServer(state, manifest);
       const timer = setTimeout(() => local.server.close(), 10 * 60_000);
       let timeout: NodeJS.Timeout | undefined;
       try {
         console.log('Opening browser for GitHub App registration...');
-        await open(`${local.url}/start`);
+        await (this.options.open ?? open)(`${local.url}/start`);
         let code: string;
-        try { code = await Promise.race([local.result, new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error('GitHub registration timed out. Run `shrimp auth login github` to retry.')), 10 * 60_000); })]); }
+        try { code = await Promise.race([local.result, new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error('GitHub registration timed out. Run `shrimp init` to retry.')), 10 * 60_000); })]); }
         finally { clearTimeout(timer); if (timeout) clearTimeout(timeout); local.server.close(); }
-        const response = await fetch(`https://api.github.com/app-manifests/${encodeURIComponent(code)}/conversions`, { method: 'POST', headers: { accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' } });
+        const response = await (this.options.fetch ?? fetch)(`https://api.github.com/app-manifests/${encodeURIComponent(code)}/conversions`, { method: 'POST', headers: { accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' } });
         if (!response.ok) throw new Error(`GitHub App registration exchange failed (HTTP ${response.status}). Retry authentication; registration codes expire after one hour.`);
         const data = await response.json() as ManifestResponse;
         if (!data.id || !data.pem || !data.webhook_secret || !data.slug) throw new Error('GitHub returned incomplete App credentials; retry registration.');
-        const credentials: GitHubCredentials = { appId: data.id, privateKey: data.pem, webhookSecret: data.webhook_secret, slug: data.slug };
+        const credentials: GitHubCredentials = { appId: data.id, privateKey: data.pem, webhookSecret: data.webhook_secret, slug: data.slug, manifestWebhookUrl: options.webhookUrl };
         // Persist the app immediately, so failure during installation can resume without registering another App.
         await this.store.set({ provider: this.id, credentials });
-        current = { app: new App({ appId: data.id, privateKey: data.pem }), credentials, installationId: undefined };
+        current = { app: this.createApp(credentials), credentials, installationId: undefined };
       } catch (error) { local.server.close(); throw error; }
     }
     if (!current.installationId || !await this.validate()) {
       const installUrl = `https://github.com/apps/${encodeURIComponent(current.credentials.slug)}/installations/new`;
       console.log('Opening GitHub App installation. Select the repositories Shrimp should access.');
-      await open(installUrl);
-      await input({ message: 'After installing the app on the selected repositories, press Enter to verify access' });
+      await (this.options.open ?? open)(installUrl);
+      await (this.options.input ?? input)({ message: 'After installing the app on the selected repositories, press Enter to verify access' });
       const installations = await current.app.octokit.request('GET /app/installations');
       const candidates = installations.data;
       if (!candidates.length) throw new Error('No installation found. Install the Shrimp app on at least one repository, then retry.');
-      const preferred = candidates.length === 1 ? candidates[0] : candidates[await select({ message: 'Select the GitHub account installation to use', choices: candidates.map((item, index) => ({ name: `${item.account?.login ?? 'GitHub account'} (${item.target_type})`, value: index })) })];
+      const preferred = candidates.length === 1 ? candidates[0] : candidates[await (this.options.select ?? select)({ message: 'Select the GitHub account installation to use', choices: candidates.map((item, index) => ({ name: `${item.account?.login ?? 'GitHub account'} (${item.target_type})`, value: index })) })];
       const octokit = await current.app.getInstallationOctokit(preferred.id);
       try { await octokit.request('GET /installation/repositories', { per_page: 1 }); }
       catch { throw new Error('GitHub installation was found, but repository access could not be verified. Check app permissions and selected repositories.'); }

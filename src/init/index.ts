@@ -1,9 +1,9 @@
 import type { CredentialStore } from '../storage.js';
-import type { GitHubCredentials } from '../auth/github.js';
+import { GitHubProvider, type GitHubCredentials } from '../auth/github.js';
 import { confirm } from '@inquirer/prompts';
 import open from 'open';
 import { deploymentState, saveDeployment } from './state.js';
-import { provision, type ProvisionOptions } from './cloudflare.js';
+import { provision, finalizeProvision, type ProvisionOptions } from './cloudflare.js';
 import { configureRepository, configureWebhook, createApp, describeWebhook, prepareGitHub, type GitHubApp } from './github.js';
 import { type Repository } from './process.js';
 
@@ -13,25 +13,40 @@ export interface OnboardingOptions extends ProvisionOptions {
   app?: GitHubApp;
   log?: (message: string) => void;
   confirmWebhook?: (settingsUrl: string) => Promise<void>;
+  authenticateGitHub?: (webhookUrl: string) => Promise<void>;
 }
 export async function onboard(store: CredentialStore, repository: Repository, options: OnboardingOptions = {}) {
   const log = options.log ?? console.log;
   const accountId = (await store.get('cloudflare'))?.config?.accountId;
-  const credentials = (await store.get('github'))?.credentials as GitHubCredentials | undefined;
+  let credentials = (await store.get('github'))?.credentials as GitHubCredentials | undefined;
   if (typeof accountId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(accountId)) throw new Error('Select a Cloudflare account before provisioning.');
-  if (!credentials?.appId || !credentials.privateKey || !credentials.webhookSecret) throw new Error('Authenticate the GitHub App before provisioning.');
-  const app = options.app ?? createApp(credentials);
-  const access = await prepareGitHub(app, credentials, repository);
-  const state = await deploymentState(store, accountId, credentials.appId);
-  const hook = (await app.octokit.request('GET /app/hook/config')).data;
-  if (hook.url && hook.url !== 'https://localhost.invalid/shrimp-webhook-disabled' && hook.url !== `${state.url}/webhooks/github`) {
-    throw new Error(`This GitHub App already has webhook URL ${describeWebhook(hook.url)}. Refusing to replace another deployment; use a separate App.`);
+  // A saved binding must be checked before redeploying or replacing any secrets.
+  let state = await deploymentState(store, accountId, credentials?.appId);
+  if (credentials?.appId) {
+    const existingApp = options.app ?? createApp(credentials);
+    const hook = (await existingApp.octokit.request('GET /app/hook/config')).data;
+    if (hook.url && hook.url !== 'https://localhost.invalid/shrimp-webhook-disabled' && hook.url !== `${state.url}/webhooks/github`) {
+      throw new Error(`This GitHub App already has webhook URL ${describeWebhook(hook.url)}. Refusing to replace another deployment; use a separate App.`);
+    }
+  } else if (state.appId !== undefined) {
+    throw new Error('This deployment is bound to an existing GitHub App. Restore its credentials before rerunning shrimp init; refusing to create a replacement App.');
   }
   log(`Provisioning ${state.id} in your Cloudflare account. Rerun shrimp init to resume if interrupted.`);
-  const url = await provision(store, state, credentials, repository, access.installationId, access.repositoryId, options);
+  const url = await provision(store, state, options);
   const webhookUrl = `${url}/webhooks/github`;
-  await configureWebhook(app, credentials, webhookUrl);
-  if (state.webhookConfirmedUrl !== webhookUrl) {
+  if (options.authenticateGitHub) await options.authenticateGitHub(webhookUrl);
+  else if (!options.app) {
+    const provider = new GitHubProvider(store);
+    if (!await provider.validate()) await provider.authenticate({ webhookUrl });
+  }
+  credentials = (await store.get('github'))?.credentials as GitHubCredentials | undefined;
+  if (!credentials?.appId || !credentials.privateKey || !credentials.webhookSecret) throw new Error('Authenticate the GitHub App before finalizing deployment.');
+  state = await deploymentState(store, accountId, credentials.appId);
+  const app = options.app ?? createApp(credentials);
+  const access = await prepareGitHub(app, credentials, repository);
+  const manifestConfigured = await configureWebhook(app, credentials, webhookUrl);
+  await finalizeProvision(store, state, credentials, repository, access.installationId, access.repositoryId, options);
+  if (!manifestConfigured && state.webhookConfirmedUrl !== webhookUrl) {
     const settingsUrl = `https://github.com/settings/apps/${credentials.slug}`;
     log(`Webhook endpoint configured: ${webhookUrl}\nGitHub does not expose webhook activation through its App API. In General settings > Webhook, check “Active” and save to finish setup.`);
     if (options.confirmWebhook) await options.confirmWebhook(settingsUrl);

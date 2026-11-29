@@ -7,7 +7,7 @@ import { parseGitHubRemote, detectRepository } from '../dist/init/process.js';
 import { deploymentState } from '../dist/init/state.js';
 import { FileCredentialStore } from '../dist/storage.js';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { provision } from '../dist/init/cloudflare.js';
+import { provision, finalizeProvision } from '../dist/init/cloudflare.js';
 import { onboard } from '../dist/init/index.js';
 import { configureWebhook, configureRepository, prepareGitHub, labels, defaultFactoryConfig } from '../dist/init/github.js';
 
@@ -38,6 +38,12 @@ test('deployment ID is secure, account-specific, stable under shared credential-
     assert.equal(ids[0].id, ids[1].id); assert.match(ids[0].id, /^shrimp-[a-f0-9]{24}$/);
     assert.notEqual((await deploymentState(a, 'account-b', 123)).id, ids[0].id);
     await assert.rejects(deploymentState(a, 'account-a', 456), /different GitHub App/);
+    const bootstrap = await deploymentState(a, 'account-bootstrap');
+    assert.equal(bootstrap.appId, undefined);
+    const bindings = await Promise.allSettled([deploymentState(a, 'account-bootstrap', 123), deploymentState(b, 'account-bootstrap', 456)]);
+    assert.equal(bindings.filter(result => result.status === 'fulfilled').length, 1);
+    assert.equal(bindings.filter(result => result.status === 'rejected').length, 1);
+    assert.equal((await deploymentState(a, 'account-bootstrap')).id, bootstrap.id);
     assert.equal((await stat(join(dir, 'auth.json'))).mode & 0o777, 0o600);
   } finally { if (old === undefined) delete process.env.SHRIMP_CONFIG_DIR; else process.env.SHRIMP_CONFIG_DIR = old; await rm(dir, { recursive: true, force: true }); }
 });
@@ -89,6 +95,7 @@ async function provisioningFixture(callback) {
         if (cloud.failNextQueueCreate) { cloud.failNextQueueCreate = false; throw new Error('Temporary queue creation failure'); }
         cloud.queue = true;
       } else if (parts[0] === 'deploy') {
+        if (cloud.deployError) throw cloud.deployError;
         configs.push(JSON.parse(await readFile(join(options.cwd, 'wrangler.json'), 'utf8')));
         assert.equal(await readFile(join(options.cwd, 'migrations', '0001.sql'), 'utf8'), 'SELECT 1;');
         return { stdout: `Deployed ${url}`, stderr: '' };
@@ -102,7 +109,12 @@ async function provisioningFixture(callback) {
       return new Response(JSON.stringify({ ok: true, deploymentId: cloud.healthId }), { status: 200 });
     },
   };
-  const invoke = async () => provision(store, await deploymentState(store, state.accountId, credentials.appId), credentials, repository, 456, 789, options);
+  const invoke = async () => {
+    const current = await deploymentState(store, state.accountId, credentials.appId);
+    const result = await provision(store, current, options);
+    await finalizeProvision(store, current, credentials, repository, 456, 789, options);
+    return result;
+  };
   try { await callback({ invoke, cloud, calls, configs, state, url, assetsDir, store, options }); }
   finally {
     for (const dir of directories) await assert.rejects(stat(dir), { code: 'ENOENT' });
@@ -145,6 +157,33 @@ test('provisioning recovers partial DB creation and queue creation failure witho
     assert.equal(cloud.databases.length, 1);
     assert.equal(calls.filter(call => call.args[0] === 'd1' && call.args[1] === 'create').length, 1);
     assert.equal(cloud.queue, true);
+  });
+});
+
+test('missing workers.dev registration explains onboarding and provisioning resumes without duplicate resources', async () => {
+  await provisioningFixture(async ({ invoke, cloud, calls, url }) => {
+    const failure = new Error('npx deploy failed: You need to register a workers.dev subdomain before publishing to workers.dev');
+    cloud.deployError = failure;
+    await assert.rejects(invoke(), error => {
+      assert.match(error.message, /https:\/\/dash\.cloudflare\.com\/account-123\/workers\/onboarding/);
+      assert.match(error.message, /Register a workers\.dev subdomain/);
+      assert.match(error.message, /Then retry:\n  shrimp init/);
+      assert.equal(error.cause, failure);
+      return true;
+    });
+    assert.equal(calls.some(call => call.args[0] === 'secret'), false);
+    delete cloud.deployError;
+    assert.equal(await invoke(), url);
+    assert.equal(cloud.databases.length, 1);
+    assert.equal(calls.filter(call => call.args.slice(0, 2).join(' ') === 'queues create').length, 1);
+  });
+});
+
+test('unrelated deployment errors are preserved', async () => {
+  await provisioningFixture(async ({ invoke, cloud }) => {
+    const failure = new Error('Cloudflare authentication failed');
+    cloud.deployError = failure;
+    await assert.rejects(invoke(), error => error === failure);
   });
 });
 
@@ -193,6 +232,90 @@ test('onboarding activation decline is resumable and a confirmed deployment skip
   });
 });
 
+test('infrastructure deploys and passes health before App creation; bootstrap and converted App resume safely', async () => {
+  await provisioningFixture(async ({ store, options, state, url, assetsDir, calls }) => {
+    const { appId, ...bootstrap } = state;
+    await store.set({ provider: `deployment:${state.accountId}`, config: bootstrap });
+    await store.set({ provider: 'cloudflare', config: { accountId: state.accountId } });
+    const cwd = join(assetsDir, 'phase-checkout'); await mkdir(cwd);
+    const order = []; let interrupt = true;
+    const target = `${url}/webhooks/github`;
+    const app = {
+      octokit: { request: async route => {
+        order.push(route);
+        assert.equal(calls.some(call => call.args[0] === 'deploy'), true);
+        if (route === 'GET /app/hook/config') return { data: { url: target } };
+        if (route === 'GET /app') return { data: { events: ['issues'] } };
+        if (route === 'GET /repos/{owner}/{repo}/installation') return { data: { id: 456, permissions: { issues: 'write', contents: 'read' } } };
+        assert.fail(`Unexpected App call: ${route}`);
+      } },
+      getInstallationOctokit: async () => ({ request: async route => {
+        order.push(route);
+        return { data: route === 'GET /repos/{owner}/{repo}' ? { id: 789 } : {} };
+      } }),
+    };
+    const initOptions = { ...options, app, cwd, log: () => {},
+      fetch: async (...args) => { order.push('health'); return options.fetch(...args); },
+      execute: async (...args) => { const parts = args[1].slice(2); if (parts[0] === 'deploy' || parts[0] === 'secret' || parts[1] === 'execute') order.push(parts.slice(0, 2).join(' ')); return options.execute(...args); },
+      authenticateGitHub: async endpoint => {
+        order.push('authenticate'); assert.equal(endpoint, target);
+        assert.ok(order.indexOf('health') < order.indexOf('authenticate'));
+        assert.equal(calls.some(call => call.args[0] === 'secret'), false);
+        assert.equal((await deploymentState(store, state.accountId)).appId, undefined);
+        if (interrupt) throw new Error('Before conversion');
+        await store.set({ provider: 'github', credentials: { ...credentials, manifestWebhookUrl: endpoint } });
+        throw new Error('After conversion');
+      },
+      confirmWebhook: async () => assert.fail('manifest-created App needs no manual activation'),
+    };
+    await assert.rejects(onboard(store, repository, initOptions), /Before conversion/);
+    const saved = await deploymentState(store, state.accountId);
+    assert.equal(saved.url, url); assert.equal(saved.databaseId, 'database-123'); assert.equal(saved.appId, undefined);
+    interrupt = false; order.length = 0;
+    await assert.rejects(onboard(store, repository, initOptions), /After conversion/);
+    assert.equal((await deploymentState(store, state.accountId)).appId, undefined);
+    order.length = 0;
+    const resumed = { ...initOptions, authenticateGitHub: async () => { order.push('authenticate'); } };
+    await onboard(store, repository, resumed);
+    assert.equal((await deploymentState(store, state.accountId)).appId, credentials.appId);
+    assert.ok(order.indexOf('health') < order.indexOf('authenticate'));
+    assert.ok(order.indexOf('authenticate') < order.indexOf('GET /repos/{owner}/{repo}/installation'));
+    assert.ok(order.indexOf('GET /repos/{owner}/{repo}') < order.indexOf('secret bulk'));
+    assert.ok(order.indexOf('secret bulk') < order.indexOf('d1 execute'));
+    assert.ok(order.indexOf('d1 execute') < order.indexOf('GET /repos/{owner}/{repo}/labels/{name}'));
+    await onboard(store, repository, resumed);
+    assert.equal(order.includes('PATCH /app/hook/config'), false);
+  });
+});
+
+test('App binding is locked, bind-once and preserves bootstrap and legacy deployment metadata', async () => {
+  await provisioningFixture(async ({ store, state, url }) => {
+    const { appId, ...bootstrap } = state;
+    await store.set({ provider: `deployment:${state.accountId}`, config: { ...bootstrap, databaseId: 'db', url, webhookConfirmedUrl: `${url}/webhooks/github` } });
+    const bound = await deploymentState(store, state.accountId, 123);
+    assert.equal(bound.id, state.id); assert.equal(bound.databaseId, 'db'); assert.equal(bound.url, url);
+    assert.equal(bound.webhookConfirmedUrl, `${url}/webhooks/github`);
+    await assert.rejects(deploymentState(store, state.accountId, 456), /different GitHub App/);
+    assert.deepEqual(await deploymentState(store, state.accountId), bound);
+    assert.deepEqual(await deploymentState(store, state.accountId, 123), bound);
+  });
+});
+
+test('binding mismatch and foreign hook refuse redeployment and secret replacement', async () => {
+  await provisioningFixture(async ({ store, options, state, calls }) => {
+    await store.set({ provider: 'cloudflare', config: { accountId: state.accountId } });
+    await store.set({ provider: 'github', credentials: { ...credentials, appId: 999 } });
+    await assert.rejects(onboard(store, repository, { ...options, log: () => {} }), /different GitHub App/);
+    assert.equal(calls.length, 0);
+    await assert.rejects(finalizeProvision(store, state, { ...credentials, appId: 999 }, repository, 456, 789, options), /different GitHub App/);
+    assert.equal(calls.length, 0);
+    await store.set({ provider: 'github', credentials });
+    const app = { octokit: { request: async () => ({ data: { url: 'https://foreign.example/hook' } }) } };
+    await assert.rejects(onboard(store, repository, { ...options, app, log: () => {} }), /Refusing to replace/);
+    assert.equal(calls.length, 0);
+  });
+});
+
 test('GitHub hook config refuses a foreign URL even when inactive and uses App JWT endpoints', async () => {
   const calls = [];
   const app = { octokit: { request: async (route, parameters) => { calls.push({ route, parameters }); return { data: { url: 'https://secret-user:secret-pass@foreign.example/hook?token=secret-token', active: false } }; } } };
@@ -207,6 +330,21 @@ test('GitHub hook config refuses a foreign URL even when inactive and uses App J
   await configureWebhook(app, credentials, 'https://ours.example/webhooks/github');
   assert.deepEqual(calls.map(call => call.route), ['GET /app/hook/config', 'PATCH /app/hook/config']);
   assert.equal(calls[1].parameters.secret, credentials.webhookSecret);
+});
+
+test('manifest provenance skips PATCH only when the actual hook still matches', async () => {
+  const target = 'https://ours.example/webhooks/github';
+  let actual = target; const calls = [];
+  const app = { octokit: { request: async route => { calls.push(route); return { data: { url: actual } }; } } };
+  const created = { ...credentials, manifestWebhookUrl: target };
+  assert.equal(await configureWebhook(app, created, target), true);
+  assert.deepEqual(calls, ['GET /app/hook/config']);
+  calls.length = 0; actual = 'https://localhost.invalid/shrimp-webhook-disabled';
+  assert.notEqual(await configureWebhook(app, created, target), true);
+  assert.deepEqual(calls, ['GET /app/hook/config', 'PATCH /app/hook/config']);
+  calls.length = 0; actual = target;
+  assert.notEqual(await configureWebhook(app, credentials, target), true);
+  assert.deepEqual(calls, ['GET /app/hook/config', 'PATCH /app/hook/config']);
 });
 
 test('GitHub chooses repository-specific installation and provides manual missing event guidance', async () => {

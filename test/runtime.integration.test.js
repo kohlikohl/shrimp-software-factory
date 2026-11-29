@@ -28,7 +28,7 @@ test('production Worker bundle validates signed intake and D1 atomically admits 
     const githubCalls = [];
     let loseFirstCommentResponse = true;
     let runtimeYaml = DEFAULT_FACTORY_YAML;
-    mf = new Miniflare(convertV4MiniflareOptions({
+    const runtimeOptions = {
       modules: true, script: await readFile(join(dir, 'bundle', 'worker.js'), 'utf8'), compatibilityDate: '2026-04-01',
       bindings: { GITHUB_WEBHOOK_SECRET: 'test-secret', GITHUB_APP_ID: '1', GITHUB_PRIVATE_KEY: privateKey, DEPLOYMENT_ID: id },
       outboundService: async request => {
@@ -59,14 +59,27 @@ test('production Worker bundle validates signed intake and D1 atomically admits 
       },
       d1Databases: ['DB'], queueProducers: { EVENTS: 'events' },
       workflows: { FACTORY_WORKFLOW: { name: 'factory', className: 'FactoryWorkflow' } },
-    }));
-    const db = await mf.getD1Database('DB');
+    };
+    // Bootstrap must be healthy before an App exists, while intake remains closed.
+    mf = new Miniflare(convertV4MiniflareOptions({ ...runtimeOptions, bindings: { DEPLOYMENT_ID: id } }));
+    let db = await mf.getD1Database('DB');
     const sql = (await readFile('src/runtime/migrations/0001_runtime.sql', 'utf8')).replace(/--[^\n]*/g, '');
     await db.batch(sql.split(';').map(s => s.trim()).filter(Boolean).map(s => db.prepare(s)));
-    await db.prepare("INSERT INTO repositories(repository_id, installation_id, owner, name) VALUES (1, 2, 'owner', 'repo')").run();
     const health = await (await mf.dispatchFetch('https://shrimp.test/health')).json();
     assert.equal(health.ok, true);
     assert.equal(health.deploymentId, id);
+    const bootstrapResponse = await mf.dispatchFetch('https://shrimp.test/webhooks/github', {
+      method: 'POST', body: '{}', headers: {
+        'x-github-event': 'ping',
+        'x-hub-signature-256': `sha256=${createHmac('sha256', 'test-secret').update('{}').digest('hex')}`,
+      },
+    });
+    assert.equal(bootstrapResponse.status, 401);
+    assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM deliveries').first()).n, 0);
+    assert.equal(githubCalls.length, 0, 'bootstrap must not need GitHub API credentials');
+    await mf.setOptions(convertV4MiniflareOptions(runtimeOptions));
+    db = await mf.getD1Database('DB');
+    await db.prepare("INSERT INTO repositories(repository_id, installation_id, owner, name) VALUES (1, 2, 'owner', 'repo')").run();
     const body = JSON.stringify({ action: 'labeled', installation: { id: 2 }, repository: { id: 1 }, issue: { number: 3 }, label: { name: 'shrimp:ready' } });
     const headers = {
       'x-github-event': 'issues', 'x-github-delivery': 'real-workerd-delivery',

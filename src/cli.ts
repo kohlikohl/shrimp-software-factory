@@ -16,17 +16,20 @@ program.name('shrimp').description('Self-hosted event-driven software factory').
 program.command('init').description('Authenticate integrations and deploy your software factory').action(async () => {
   const repository = await detectRepository(process.cwd());
   console.log(`\n${heading('🦐 Welcome to Shrimp Software Factory')}\n`);
-  const steps: ProviderId[] = ['github', 'openai', 'cloudflare'];
+  const steps: ProviderId[] = ['cloudflare', 'openai'];
   const names: Record<ProviderId, string> = { github: 'GitHub', openai: 'OpenAI', cloudflare: 'Cloudflare' };
   for (let i = 0; i < steps.length; i++) {
     const provider = providers[steps[i]];
-    console.log(heading(`Step ${i + 1}/3 — ${names[steps[i]]}`));
+    console.log(heading(`Step ${i + 1}/2 — ${names[steps[i]]}`));
     if (await provider.validate()) { console.log(success('  ✓ Existing authentication validated') + '\n'); continue; }
     try { await provider.authenticate(); if (!await provider.validate()) throw new Error('Credential validation failed.'); console.log(success('  ✓ Authentication validated') + '\n'); }
     catch (error) { if (error instanceof Error && error.name === 'ExitPromptError') { console.log('\n' + warning('Authentication cancelled. Run `shrimp init` to resume.')); return; } throw error; }
   }
-  console.log(heading('Repository setup — GitHub App requirements and deployment') + '\n');
-  await onboard(store, repository);
+  console.log(heading('Deploy infrastructure, then create or resume the GitHub App') + '\n');
+  await onboard(store, repository, { authenticateGitHub: async webhookUrl => {
+    if (!await providers.github.validate()) await providers.github.authenticate({ webhookUrl });
+    if (!await providers.github.validate()) throw new Error('GitHub credential validation failed.');
+  } });
 });
 const auth = program.command('auth').description('Manage provider authentication');
 auth.command('status').description('Show authentication status').action(async () => { for (const id of ['github', 'openai', 'cloudflare'] as ProviderId[]) { const s = await providers[id].status(); console.log(`${id}: ${s.authenticated ? 'authenticated' : 'not authenticated'}${s.detail ? ` (${s.detail})` : ''}`); } });

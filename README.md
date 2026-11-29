@@ -4,7 +4,7 @@ A self-hosted, event-driven software factory foundation. Phase 2 connects GitHub
 
 ## Install and initialize
 
-Requires Node.js **22.12+**, npm, Git, a GitHub repository, and a Cloudflare account with Workers, Queues, D1, and Workflows available (billing may be required).
+Requires Node.js **22.12+**, npm, Git, a GitHub repository, and a Cloudflare account with Workers, Queues, D1, and Workflows available (billing may be required). Register a Cloudflare `workers.dev` subdomain before initialization.
 
 ```sh
 npm install -g shrimp-software-factory
@@ -14,9 +14,11 @@ shrimp init
 
 From a source checkout: `npm ci && npm run build && npm link`.
 
-`shrimp init` detects the GitHub remote, reuses validated provider authentication, provisions infrastructure in your selected Cloudflare account, uploads runtime secrets, configures the GitHub App webhook, registers the repository, creates missing labels and `factory.yaml`, and checks connectivity. There is no separate `connect` command. Repeat the command after a failure, or run it in a second repository to reuse the deployment. Existing repository configuration and labels are not overwritten.
+`shrimp init` detects the GitHub remote and authenticates with Cloudflare (reusing validated authentication), then deploys and checks infrastructure health **before creating a new GitHub App**. The App manifest uses the actual deployed Worker webhook URL with the webhook Active. Shrimp then guides App installation, uploads GitHub runtime secrets, and registers the repository. Initialization also creates missing labels and `factory.yaml` and checks connectivity. There is no separate `connect` command. Repeat the command after a failure, or run it in a second repository to reuse the deployment. Existing repository configuration and labels are not overwritten.
 
-New GitHub Apps request metadata read, contents read, and issues write permissions and subscribe to issue events. The manifest enables the webhook so GitHub retains the event subscription, initially pointing at a reserved `.invalid` placeholder that cannot receive deliveries. Early ping/events may fail until `init` replaces it with the deployed endpoint; they are not automatically replayed. Existing Apps may need their settings and installation permissions updated: first check **General settings > Webhook > Active** and save (GitHub hides event subscriptions when inactive), then check **Permissions & events > Issues** and approve installation permission changes. Follow the CLI's instructions and rerun initialization. During first setup, `init` opens the App settings and requires confirmation that the webhook is Active before reporting success. GitHub's App hook API cannot toggle or read activation; this is a persisted human confirmation, not live proof of delivery. A GitHub App has **one app-wide webhook URL**: Shrimp refuses to take over a foreign endpoint. Use a separate App/profile for an independent deployment.
+New GitHub Apps request metadata read, contents read, and issues write permissions and subscribe to issue events. GitHub's early App-creation ping can fail before runtime secrets are configured; it is not automatically replayed. Infrastructure health and initialization success do not verify live webhook delivery.
+
+An existing App/profile keeps its App ID and infrastructure resources. Legacy webhooks may need migration to the Worker URL and manual activation: follow the CLI's instructions, check **General settings > Webhook > Active** and save (GitHub hides event subscriptions when inactive), then check **Permissions & events > Issues** and approve installation permission changes. Rerun initialization as needed. GitHub's App hook API cannot toggle or read activation; any requested human confirmation is not live proof of delivery and is not required for every new setup. A GitHub App has **one app-wide webhook URL**: Shrimp refuses to take over a foreign endpoint. Use a separate App/profile for an independent deployment.
 
 Commit and push `factory.yaml` to the repository's **default branch** before triggering a run:
 
@@ -84,7 +86,7 @@ shrimp auth logout cloudflare
 
 Shrimp reuses its existing authentication implementations:
 
-- **GitHub:** official App Manifest registration and Octokit's GitHub App SDK. Runtime secrets contain the App ID, private key, and webhook secret; installation tokens are generated on demand and are not persisted as permanent credentials.
+- **GitHub:** official App Manifest registration and Octokit's GitHub App SDK. Runtime secrets contain the App ID, private key, and webhook secret; installation tokens are generated on demand and are not persisted as permanent credentials. Standalone `shrimp auth login github` can resume an existing App's authentication or installation. For a first-time App, use `shrimp init` so infrastructure and the real webhook endpoint exist before App creation.
 - **OpenAI/Codex:** existing official SIWC dynamic-client sign-in with state, nonce, PKCE, signed ID-token verification, and serialized refresh-token rotation. Validation includes a small, non-stored Responses request that can consume plan usage. No API-key fallback or duplicate Pi profile is introduced. **OpenAI credentials stay local because this phase has no AI execution.**
 - **Cloudflare:** Wrangler's supported login/account-selection flow. Deployment credentials remain managed locally by Wrangler; they are not uploaded to the Worker.
 
@@ -94,6 +96,7 @@ Local profile: `$XDG_CONFIG_HOME/shrimp` or `~/.config/shrimp`; override with `S
 
 - **No repository detected:** run inside a Git checkout with a GitHub `origin` remote. GitHub Enterprise/custom hosts are not supported.
 - **Missing repository access:** install the App on the target repository and accept updated permissions; rerun `shrimp init`.
+- **Missing `workers.dev` subdomain:** complete Workers onboarding and register your account's subdomain in the [Cloudflare dashboard](https://dash.cloudflare.com/), then rerun `shrimp init`.
 - **Webhook conflict:** do not overwrite another deployment's endpoint. Use its original local Shrimp profile or a separate GitHub App for a new deployment.
 - **Provisioning interrupted:** rerun `shrimp init` with the same profile and Cloudflare account. Do not delete the profile to retry. Resource creation/deployment may incur Cloudflare charges.
 - **No issue comment:** verify the config is pushed to the default branch, the issue is open and labeled, the App has issues-write permission, and GitHub App settings → Advanced → Recent Deliveries shows successful delivery. Check Cloudflare Worker logs, Queues, Workflows, and D1 run records for matching IDs. Do not paste secret-bearing diagnostic output into issues.

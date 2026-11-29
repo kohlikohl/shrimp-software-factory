@@ -43,7 +43,7 @@ export async function prepareGitHub(app: GitHubApp, credentials: GitHubCredentia
       `     ${settings}`,
       '     Under Webhook, check Active and save changes.',
       '     GitHub hides event subscriptions when the webhook is inactive.',
-      '     During initial setup, deliveries to the placeholder URL may fail until shrimp init configures the deployed endpoint.',
+      '     Early deliveries may fail until shrimp init uploads the App secrets.',
       '  2. Open Permissions & events:',
       `     ${settings}/permissions`,
       '     Under Repository permissions, set:',
@@ -74,8 +74,13 @@ export async function configureWebhook(app: GitHubApp, credentials: GitHubCreden
   if (hook.url && hook.url !== url && hook.url !== 'https://localhost.invalid/shrimp-webhook-disabled') {
     throw new Error(`The GitHub App already sends webhooks to ${describeWebhook(hook.url)}. Refusing to replace another deployment. Use a separate App or explicitly update its webhook URL in GitHub settings.`);
   }
+  if (credentials.manifestWebhookUrl === url && hook.url === url) return true;
   try { await app.octokit.request('PATCH /app/hook/config', { url, content_type: 'json', insecure_ssl: '0', secret: credentials.webhookSecret }); }
-  catch { throw new Error(`Could not configure the App webhook. Set ${url} and JSON content type at https://github.com/settings/apps/${credentials.slug} under General settings > Webhook, check Active and save, retain the original webhook secret, and rerun shrimp init.`); }
+  catch (error) {
+    const code = status(error);
+    const diagnostic = typeof code === 'number' && Number.isInteger(code) && code >= 100 && code <= 599 ? ` (GitHub HTTP ${code})` : '';
+    throw new Error(`Could not configure the App webhook${diagnostic}.\n\nTo fix:\n  1. Open https://github.com/settings/apps/${credentials.slug}\n  2. Under General settings > Webhook, set ${url}\n  3. Use JSON content type if offered, check Active and save. Retain the original webhook secret.\n\nIf this fails again after the manual update, GitHub is still rejecting the API update; report the HTTP status above.\n\nThen retry:\n  shrimp init`, { cause: error });
+  }
 }
 export async function configureRepository(client: GitHubClient, repository: Repository, cwd: string) {
   const { owner, repo } = repository;
