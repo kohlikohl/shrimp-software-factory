@@ -210,10 +210,11 @@ test('GitHub hook config refuses a foreign URL even when inactive and uses App J
 test('GitHub chooses repository-specific installation and provides manual missing event guidance', async () => {
   const calls = []; const client = { request: async route => { assert.equal(route, 'GET /repos/{owner}/{repo}'); return { data: { id: 789 } }; } };
   let events = ['issues'];
+  let permissions = { issues: 'write', contents: 'read' };
   const app = {
     octokit: { request: async (route, parameters) => {
       calls.push({ route, parameters });
-      return { data: route === 'GET /app' ? { events } : { id: 456, permissions: { issues: 'write', contents: 'read' } } };
+      return { data: route === 'GET /app' ? { events } : { id: 456, permissions } };
     } },
     getInstallationOctokit: async id => { assert.equal(id, 456); return client; },
   };
@@ -221,7 +222,27 @@ test('GitHub chooses repository-specific installation and provides manual missin
   assert.equal(result.client, client); assert.equal(result.repositoryId, 789);
   assert.deepEqual(calls[0], { route: 'GET /repos/{owner}/{repo}/installation', parameters: { owner: 'owner', repo: 'repo' } });
   events = [];
-  await assert.rejects(prepareGitHub(app, credentials, repository), /subscribe to Issues events/);
+  await assert.rejects(prepareGitHub(app, credentials, repository), error => {
+    assert.match(error.message, /^GitHub App setup is incomplete for owner\/repo\./);
+    assert.match(error.message, /Missing requirements:\n  • Issues event subscription\n\nTo fix:/);
+    assert.match(error.message, new RegExp(`https://github.com/settings/apps/${credentials.slug}/permissions`));
+    assert.match(error.message, /Issues → Read and write/);
+    assert.match(error.message, /Contents → Read-only/);
+    assert.match(error.message, /Subscribe to events, select Issues, then save changes/);
+    assert.match(error.message, /Approve any updated installation permissions for owner\/repo/);
+    assert.match(error.message, /Then retry:\n  shrimp init/);
+    assert.match(error.message, /require manual changes in GitHub/);
+    return true;
+  });
+  events = ['issues'];
+  permissions = { issues: 'read' };
+  await assert.rejects(prepareGitHub(app, credentials, repository), error => {
+    const missing = error.message.split('Missing requirements:\n')[1].split('\n\n')[0];
+    assert.equal(missing, '  • Issues: Read and write (installation permission)\n  • Contents: Read-only or higher (installation permission)');
+    return true;
+  });
+  permissions = { issues: 'write', contents: 'write' };
+  assert.equal((await prepareGitHub(app, credentials, repository)).repositoryId, 789);
 });
 
 test('GitHub creates only missing labels and exclusive-creates factory.yaml without overwriting user content', async () => {

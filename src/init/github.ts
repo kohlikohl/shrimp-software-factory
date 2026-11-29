@@ -26,8 +26,34 @@ export async function prepareGitHub(app: GitHubApp, credentials: GitHubCredentia
   catch { throw new Error(`Install the GitHub App on ${repository.fullName}: https://github.com/apps/${credentials.slug}/installations/new, then rerun shrimp init.`); }
   const metadata = (await app.octokit.request('GET /app')).data;
   const settings = `https://github.com/settings/apps/${credentials.slug}`;
-  if (!metadata.events?.includes('issues') || installation.permissions?.issues !== 'write' || !['read', 'write'].includes(installation.permissions?.contents)) {
-    throw new Error(`Update ${settings}/permissions: subscribe to Issues events, grant Issues read/write and Contents read, and approve the updated installation permissions for ${repository.fullName}. Then rerun shrimp init. GitHub does not expose an API to change App event subscriptions.`);
+  const missing = [
+    !metadata.events?.includes('issues') && 'Issues event subscription',
+    installation.permissions?.issues !== 'write' && 'Issues: Read and write (installation permission)',
+    !['read', 'write'].includes(installation.permissions?.contents) && 'Contents: Read-only or higher (installation permission)',
+  ].filter(Boolean);
+  if (missing.length) {
+    throw new Error([
+      `GitHub App setup is incomplete for ${repository.fullName}.`,
+      '',
+      'Missing requirements:',
+      ...missing.map(requirement => `  • ${requirement}`),
+      '',
+      'To fix:',
+      '  1. Open the App permissions and events settings:',
+      `     ${settings}/permissions`,
+      '  2. Under Repository permissions, set:',
+      '     Issues → Read and write',
+      '     Contents → Read-only (Read and write is also accepted)',
+      '  3. Under Subscribe to events, select Issues, then save changes.',
+      `  4. Approve any updated installation permissions for ${repository.fullName}.`,
+      `     ${settings}/installations`,
+      '     If approval is required, an installation owner must accept the request.',
+      '',
+      'Then retry:',
+      '  shrimp init',
+      '',
+      'These settings require manual changes in GitHub; Shrimp cannot update them automatically.',
+    ].join('\n'));
   }
   const client = await app.getInstallationOctokit(installation.id);
   const details = (await client.request('GET /repos/{owner}/{repo}', { owner, repo })).data;
