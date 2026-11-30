@@ -1,12 +1,14 @@
 import { spawn } from 'node:child_process';
 
 export interface CommandResult { stdout: string; stderr: string }
-export type Run = (command: string, args: string[], options?: { cwd?: string; input?: string; env?: NodeJS.ProcessEnv }) => Promise<CommandResult>;
+export type Run = (command: string, args: string[], options?: { cwd?: string; input?: string; env?: NodeJS.ProcessEnv; onOutput?: (stream: 'stdout' | 'stderr', data: string) => void }) => Promise<CommandResult>;
 export const run: Run = (command, args, options = {}) => new Promise((resolve, reject) => {
   const child = spawn(command, args, { cwd: options.cwd, env: options.env ?? process.env, stdio: ['pipe', 'pipe', 'pipe'] });
   let stdout = ''; let stderr = '';
-  child.stdout.on('data', chunk => { stdout += chunk; });
-  child.stderr.on('data', chunk => { stderr += chunk; });
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk: string) => { stdout += chunk; options.onOutput?.('stdout', chunk); });
+  child.stderr.on('data', (chunk: string) => { stderr += chunk; options.onOutput?.('stderr', chunk); });
   child.on('error', reject);
   child.stdin.on('error', () => {});
   child.stdin.end(options.input);

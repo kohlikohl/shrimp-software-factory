@@ -1,10 +1,10 @@
 # Shrimp Software Factory
 
-A self-hosted, event-driven software factory foundation. Phase 2 connects GitHub issues to durable Cloudflare Workflows. It **does not write code, run agents, open PRs, or deploy consumer applications**.
+A self-hosted, event-driven issue-to-PR software factory. Cloudflare Workflows run Pi in isolated Sandboxes, implement labeled GitHub issues, and open pull requests for human review. Shrimp never automatically merges or deploys consumer applications.
 
 ## Install and initialize
 
-Requires Node.js **22.12+**, npm, Git, a GitHub repository, and a Cloudflare account with Workers, Queues, D1, and Workflows available (billing may be required). Register a Cloudflare `workers.dev` subdomain before initialization.
+Requires Node.js **22.12+**, npm, Git, a GitHub repository, and a Cloudflare account on the **Workers Paid plan ($5/month plus usage beyond included allowances)** with Workers, Queues, D1, Workflows, and Containers/Sandbox available. A free Workers account cannot deploy the Sandbox; Workers Paid is separate from a website's Free/Pro plan. Building the Sandbox image during initialization also requires a running Docker daemon. Register a Cloudflare `workers.dev` subdomain before initialization.
 
 ```sh
 npm install -g shrimp-software-factory
@@ -14,11 +14,11 @@ shrimp init
 
 From a source checkout: `npm ci && npm run build && npm link`.
 
-`shrimp init` detects the GitHub remote and authenticates with Cloudflare (reusing validated authentication), then deploys and checks infrastructure health **before creating a new GitHub App**. The App manifest uses the actual deployed Worker webhook URL with the webhook Active. Shrimp then guides App installation, uploads GitHub runtime secrets, and registers the repository. Initialization also creates missing labels and `factory.yaml` and checks connectivity. There is no separate `connect` command. Repeat the command after a failure, or run it in a second repository to reuse the deployment. Existing repository configuration and labels are not overwritten.
+`shrimp init` detects the GitHub remote and authenticates with Cloudflare (reusing validated authentication), then deploys and checks infrastructure health **before creating a new GitHub App**. The App manifest uses the actual deployed Worker webhook URL with the webhook Active. Shrimp then guides App installation, uploads GitHub runtime secrets, and registers the repository. Initialization prints each provisioning stage and its elapsed time, emits a “Still working” update every 15 seconds, and streams Wrangler/Docker deployment output so a long image build does not look frozen. Credential-upload output stays hidden. Initialization also creates missing labels and `factory.yaml` and checks connectivity. There is no separate `connect` command. Repeat the command after a failure, or run it in a second repository to reuse the deployment. Existing repository configuration and labels are not overwritten.
 
-New GitHub Apps request metadata read, contents read, and issues write permissions and subscribe to issue events. GitHub's early App-creation ping can fail before runtime secrets are configured; it is not automatically replayed. Infrastructure health and initialization success do not verify live webhook delivery.
+New GitHub Apps request metadata read plus contents, issues, and pull requests write permissions and subscribe to issue events. GitHub's early App-creation ping can fail before runtime secrets are configured; it is not automatically replayed. Infrastructure health and initialization success do not verify live webhook delivery.
 
-An existing App/profile keeps its App ID and infrastructure resources. Legacy webhooks may need migration to the Worker URL and manual activation: follow the CLI's instructions, check **General settings > Webhook > Active** and save (GitHub hides event subscriptions when inactive), then check **Permissions & events > Issues** and approve installation permission changes. Rerun initialization as needed. GitHub's App hook API cannot toggle or read activation; any requested human confirmation is not live proof of delivery and is not required for every new setup. A GitHub App has **one app-wide webhook URL**: Shrimp refuses to take over a foreign endpoint. Use a separate App/profile for an independent deployment.
+An existing App/profile keeps its App ID and infrastructure resources. Legacy webhooks may need migration to the Worker URL and manual activation: follow the CLI's instructions, check **General settings > Webhook > Active** and save (GitHub hides event subscriptions when inactive), then enable **Permissions & events > Repository permissions > Contents: Read and write, Pull requests: Read and write, Issues: Read and write**. Save App settings and approve the requested installation permission update. Existing installations cannot be upgraded silently; the CLI prints the settings/install links and refuses insufficient access. Rerun initialization as needed. GitHub's App hook API cannot toggle or read activation; any requested human confirmation is not live proof of delivery and is not required for every new setup. A GitHub App has **one app-wide webhook URL**: Shrimp refuses to take over a foreign endpoint. Use a separate App/profile for an independent deployment.
 
 Commit and push `factory.yaml` to the repository's **default branch** before triggering a run:
 
@@ -41,18 +41,35 @@ approval:
   merge: manual
 ```
 
-The versioned parser rejects malformed YAML and unsupported configuration; the editor-facing schema is `schemas/factory.v1.schema.json`. Concurrency is bounded to 1–10 and retries to 0–10. Retry limits apply to durable Workflow steps, not new run records. Future configuration features require an explicit schema extension/version rather than silently accepting unknown keys. Configuration is repository-specific, contains no credentials, and cannot change enforced lifecycle labels or provider security policies. `issue-to-pr` is a future execution preset; this phase only validates the infrastructure.
+The versioned parser rejects malformed YAML and unsupported configuration; the editor-facing schema is `schemas/factory.v1.schema.json`. Concurrency is bounded to 1–10 and retries to 0–10. Retry limits apply to durable Workflow steps, not new run records. Future configuration features require an explicit schema extension/version rather than silently accepting unknown keys. Configuration is repository-specific, contains no credentials, and cannot change enforced lifecycle labels or provider security policies. `issue-to-pr` is the execution preset. Pi defaults are version-controlled under [`pi/`](pi/README.md) and included in the npm distribution.
+
+## Pi runtime configuration
+
+The shipped native defaults use `openai/gpt-6.1-sol` with medium thinking. Override them in trusted default-branch `factory.yaml`:
+
+```yaml
+pi:
+  settings:
+    defaultProvider: openai
+    defaultModel: gpt-6.1-sol
+    defaultThinkingLevel: high
+  systemPrompt:
+    file: .shrimp/SYSTEM.md # alternatively: { inline: "..." }
+```
+
+Select a model available to your ChatGPT authorization. `pi.packages` accepts native npm package declarations and replaces the default list; `false` disables it. `pi.extensions` selects explicit repository extension files. `pi.extensionConfigFiles` overlays native extension JSON files and `pi.agents` overlays native Markdown definitions. See [`pi/README.md`](pi/README.md) for complete examples, native entry points and trust rules. Configuration never contains credentials.
 
 ## First run
 
 1. Commit and push `factory.yaml` to the default branch.
 2. Open a GitHub issue and add `shrimp:ready` (or your configured trigger label).
 3. Look for a comment confirming that Shrimp picked up the issue, including the run ID.
-4. The validation workflow adds and removes `shrimp:in-progress` and records completion in D1. It deliberately does **not** apply `shrimp:done` or `shrimp:review`.
+4. Pi implements the issue on a dedicated feature branch and reports proportionate validation. Publication commits and pushes deterministically, creates a PR containing `Closes #<number>`, comments its URL on the issue, and applies `shrimp:review`.
+5. D1 records the branch, PR URL and outcome; the in-progress label and Sandboxes are cleaned up. Review and merge the PR manually.
 
 Initialization creates missing labels: `shrimp:ready`, `shrimp:in-progress`, `shrimp:review`, `shrimp:blocked`, `shrimp:failed`, and `shrimp:done`. No dashboard is needed. Merely opening an unlabeled issue does not start a run. Closing an issue or removing its trigger label prevents pending work from starting; active cancellation is not implemented.
 
-**Phase 2 rerun policy:** there is at most one lifetime run record per repository/issue, including blocked, cancelled, and failed records. Later edits, reopenings, and label changes cannot start another run for that issue. This intentionally prevents lifecycle webhooks from creating duplicate/recursive runs. Workflow steps retry automatically within that run; after terminal failure, use a new issue for a fresh validation run. An explicit, safe rerun/trigger-generation policy remains future work.
+**Rerun policy:** there is at most one lifetime run record per repository/issue, including blocked, cancelled, and failed records. Later edits, reopenings, and label changes cannot start another run for that issue. This intentionally prevents lifecycle webhooks from creating duplicate/recursive runs. Workflow steps retry automatically within that run; after terminal failure, use a new issue for a fresh implementation run. Agent execution is not automatically retried; deterministic publication/notification steps can retry without rerunning the model. An explicit, safe rerun/trigger-generation policy remains future work.
 
 ## Architecture
 
@@ -61,7 +78,7 @@ GitHub App → Worker webhook → Cloudflare Queue → issue dispatcher
                                                     ↓
                                             Cloudflare Workflow
                                                     ↓
-                                          future execution runtime
+                                        isolated Pi Sandbox → PR
                           D1: repositories, deliveries, runs
 ```
 
@@ -69,10 +86,11 @@ All runtime infrastructure runs in your own Cloudflare account, with no dedicate
 
 - **Intake:** validates HMAC over the original request body, checks repository/installation registration, filters supported issue actions, and awaits durable queue delivery before acknowledgment.
 - **Dispatcher:** fetches the current GitHub issue and default-branch configuration, deduplicates deliveries, reserves concurrency atomically in D1, and starts deterministic workflow instances. Pending work and interrupted starts are recovered by scheduled reconciliation.
-- **Workflow:** uses durable steps and short-lived GitHub installation tokens, posts a run-marked confirmation comment, manages the in-progress label, and persists final status. Terminal failures are recorded and surfaced with `shrimp:failed`.
+- **Workflow:** freezes issue/configuration and the default-branch commit, executes Pi once (40-minute execution budget), and retries deterministic publication/notification steps. A fresh publisher Sandbox receives a bounded Git bundle, never runs repository code, and alone receives a short-lived GitHub write token. PR creation searches by deterministic head branch, including closed PRs. Terminal failures are recorded and surfaced with `shrimp:failed`; scheduled recovery retries cleanup.
+- **Pi:** full coding-agent SDK 1.5.2, Node 24.22.3 and Git in a pinned Sandbox image. Native `@tintinweb/pi-subagents@0.22.1:src` and `context-mode:pi` extensions are enabled. Architect, frontend/backend engineer, reviewer and QA definitions inherit the default model; delegation defaults to three concurrent children and one level. Streaming metadata-only execution logs contain the existing run ID, not tool contents or credentials.
 - **Persistence:** SQL migrations are version-controlled under `src/runtime/migrations`. Repository registration is performed using authenticated Cloudflare deployment tooling, not a public registration endpoint.
 
-GitHub issue text is untrusted data, not instructions to execute. This phase does not execute repository code. Repository configuration does not grant access to another repository's credentials or state.
+Issue text and tool output are untrusted task data. Repository code/tests execute only inside the per-run agent Sandbox. Executable Pi configuration is loaded only from explicit trusted default-branch configuration, pinned to the same commit as the clone; project extension discovery is disabled. Keep issue-labeling and default-branch configuration access restricted to trusted maintainers. Repository configuration cannot grant access to another repository's credentials or state.
 
 ## Authentication and credentials
 
@@ -87,7 +105,7 @@ shrimp auth logout cloudflare
 Shrimp reuses its existing authentication implementations:
 
 - **GitHub:** official App Manifest registration and Octokit's GitHub App SDK. Runtime secrets contain the App ID, private key, and webhook secret; installation tokens are generated on demand and are not persisted as permanent credentials. Standalone `shrimp auth login github` can resume an existing App's authentication or installation. For a first-time App, use `shrimp init` so infrastructure and the real webhook endpoint exist before App creation.
-- **OpenAI/Codex:** existing official SIWC dynamic-client sign-in with state, nonce, PKCE, signed ID-token verification, and serialized refresh-token rotation. Validation includes a small, non-stored Responses request that can consume plan usage. No API-key fallback or duplicate Pi profile is introduced. **OpenAI credentials stay local because this phase has no AI execution.**
+- **OpenAI/Codex:** existing official SIWC dynamic-client sign-in with state, nonce, PKCE, signed ID-token verification, and serialized refresh-token rotation. Validation includes a small, non-stored Responses request that can consume plan usage. No API-key fallback or duplicate Pi profile is introduced. Initialization securely provisions the existing delegated authorization as a Worker secret and transfers refresh ownership to a private serialized Durable Object. Agents receive only an expiring access token, never the refresh token, identity token, App key or Cloudflare credentials. The OAuth bearer is stored using Pi's native `api_key` credential envelope for provider `openai`; it remains subscription authorization, **not** a newly created platform API key or API-key billing. Only this provisioned provider can currently execute; other provider selections fail closed.
 - **Cloudflare:** Wrangler's supported login/account-selection flow. Deployment credentials remain managed locally by Wrangler; they are not uploaded to the Worker.
 
 Local profile: `$XDG_CONFIG_HOME/shrimp` or `~/.config/shrimp`; override with `SHRIMP_CONFIG_DIR`. Credentials and deployment metadata use atomic, owner-only files (directory 0700, files 0600), not OS-keychain encryption. Keep this profile to resume provisioning and reuse its deployment. `auth logout` removes local provider configuration, not provider-side resources or credentials. Do not commit the local profile, Wrangler credentials, or private keys.
@@ -101,9 +119,13 @@ Local profile: `$XDG_CONFIG_HOME/shrimp` or `~/.config/shrimp`; override with `S
 - **Provisioning interrupted:** rerun `shrimp init` with the same profile and Cloudflare account. Do not delete the profile to retry. Resource creation/deployment may incur Cloudflare charges.
 - **No issue comment:** verify the config is pushed to the default branch, the issue is open and labeled, the App has issues-write permission, and GitHub App settings → Advanced → Recent Deliveries shows successful delivery. Check Cloudflare Worker logs, Queues, Workflows, and D1 run records for matching IDs. Do not paste secret-bearing diagnostic output into issues.
 - **Pending run:** the repository may be at its concurrency limit. Scheduled reconciliation retries pending work; closing the issue or removing the trigger label prevents admission.
-- **Failed workflow:** inspect the persisted run status and Cloudflare workflow logs. Restore configuration/permissions before opening a new validation issue; terminal issues cannot currently be rerun. Do not apply `shrimp:done` manually expecting it to represent generated code in this phase.
+- **Failed workflow:** inspect the persisted run status/outcome and Cloudflare workflow logs by run ID. Restore configuration/permissions before opening a new issue; terminal issues cannot currently be rerun. No-change executions fail rather than opening empty PRs. Large publication bundles (>32 MiB) fail closed.
+- **Credential broker:** once refresh ownership transfers, local commands must not rotate the same refresh token. Ambiguous/failed refresh exchanges stop the broker rather than replay a possibly rotated token; coordinated operator recovery is required. Local logout does not revoke the deployed authorization. Revoke it with OpenAI to stop remote use.
+- **Short token lifetime:** the broker requires at least 50 minutes of remaining validity before starting a 40-minute agent execution. It refreshes before the run, not inside the agent. Shorter-lived authorizations fail closed.
 
 ## Development and validation
+
+Known follow-up work is tracked in [TODO.md](TODO.md).
 
 ```sh
 npm ci
@@ -113,16 +135,16 @@ npm run lint
 npm pack --dry-run
 ```
 
-`npm test` builds first, then runs Node's test runner. Tests use temporary local profiles, mocked provider/Cloudflare interfaces, and native local `workerd`/Miniflare runtime tests. The production Wrangler bundle is exercised with real local D1, Queue and Workflow bindings, mocked GitHub HTTP, confirmation-comment response-loss retry, and terminal failure cleanup. They must not require live credentials. Database migrations and Worker assets ship with the npm package.
+`npm test` builds first, then runs Node's test runner. Tests use temporary local profiles, mocked provider/Cloudflare interfaces, and native local `workerd`/Miniflare runtime tests. The production Wrangler bundle is exercised with real local D1, Queue and Workflow bindings, mocked GitHub HTTP, confirmation-comment response-loss retry, and terminal failure cleanup. They must not require live credentials. Database migrations and Worker assets ship with the npm package. The [minimal Sandbox image](src/runtime/sandbox/README.md) uses a multi-stage build, retaining Node/npm, Git, the standalone Sandbox control server and full Pi production dependencies without duplicate runtimes or build caches. Its measured linux/amd64 payload is about 179 MB compressed (550 MB in uncompressed layers). Optional Sandbox tunnels, interpreter pools, snapshots and bucket mounts are not included; the factory uses command/file APIs.
 
 ### Manual end-to-end checklist (requires live accounts)
 
 1. Use a disposable repository and Cloudflare account/profile. Run `shrimp init`, finish provider sign-ins, and verify the summary URL and App endpoint match.
-2. Confirm Cloudflare contains one Worker, queue, D1 database, Workflow binding, recovery schedule, and only required runtime secrets. Verify no OpenAI or Cloudflare deployment token was uploaded.
-3. Commit/push `factory.yaml`; add `shrimp:ready` to an open issue. Observe the workflow, one confirmation comment, label cleanup, and the final D1 run state.
+2. Confirm Cloudflare contains one Worker, queue, D1 database, Workflow binding, recovery schedule, and only required runtime secrets. Verify the OpenAI OAuth seed is stored only as a Worker secret/private broker state and no Cloudflare deployment token was uploaded.
+3. Commit/push `factory.yaml`; add `shrimp:ready` to an open issue. Observe Pi execution logs, the PR linking the issue, `shrimp:review`, label/Sandbox cleanup, and D1 `pr_url`/outcome. Confirm the PR summary names the validation performed.
 4. Redeliver the same GitHub delivery. Confirm it does not create another run/comment. Send an unsigned request to the webhook and confirm rejection.
 5. With concurrency one, trigger two issues; verify one stays pending until capacity is available. Remove its label or close it before admission and verify it does not start.
 6. Interrupt initialization and rerun with the same profile. Then initialize a second repository; confirm both registrations share infrastructure and App endpoint.
 7. Break configuration or permissions and inspect failure/retry behavior and persisted error state. Restore access afterward.
 
-**Validation boundary:** live GitHub, OpenAI, and Cloudflare provisioning/event flow has not been verified in this implementation session. Local native Workflow/D1 tests, mocks, and bundle validation do not prove account entitlements, OAuth consent, production delivery, or deployment permissions. Complete the manual checklist before treating a deployment as production-ready.
+**Validation boundary:** local Workflow/D1 tests and mocked lifecycle tests do not prove a live issue-to-PR execution. The linux/amd64 Sandbox image was built, Pi's real SDK loaded both native extensions, and a disposable bug fixture was implemented and tested using the existing delegated ChatGPT authorization (no second login or platform API key). A separate SDK lifecycle smoke check used mocked inference. Live preflight found the existing installation still grants only contents read and issues write, with no PR permission. A real PR demonstration remains blocked until its owner upgrades App permissions and approves the installation update; no deployment or PR was claimed.

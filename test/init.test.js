@@ -9,6 +9,7 @@ import { FileCredentialStore } from '../dist/storage.js';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { provision, finalizeProvision } from '../dist/init/cloudflare.js';
 import { onboard } from '../dist/init/index.js';
+import { formatError } from '../dist/output.js';
 import { configureWebhook, configureRepository, prepareGitHub, labels, defaultFactoryConfig } from '../dist/init/github.js';
 
 for (const remote of ['git@github.com:owner/repo.git', 'https://github.com/owner/repo.git', 'ssh://git@github.com/owner/repo']) {
@@ -67,10 +68,11 @@ async function provisioningFixture(callback) {
     },
   };
   const state = await deploymentState(store, 'account-123', credentials.appId);
-  const calls = []; const directories = new Set(); const configs = [];
+  const calls = []; const directories = new Set(); const configs = []; const logs = [];
   const cloud = { databases: [], queue: false, failAfterDatabaseCreate: false, failNextQueueCreate: false, healthId: state.id };
   const url = `https://${state.id}.account.workers.dev`;
   const options = {
+    log: message => logs.push(message),
     assets: pathToFileURL(`${assetsDir}/`),
     execute: async (command, args, options) => {
       assert.equal(locked, false, 'cloud commands must not run under credential-store lock');
@@ -115,12 +117,40 @@ async function provisioningFixture(callback) {
     await finalizeProvision(store, current, credentials, repository, 456, 789, options);
     return result;
   };
-  try { await callback({ invoke, cloud, calls, configs, state, url, assetsDir, store, options }); }
+  try { await callback({ invoke, cloud, calls, configs, state, url, assetsDir, store, options, logs }); }
   finally {
     for (const dir of directories) await assert.rejects(stat(dir), { code: 'ENOENT' });
     await rm(assetsDir, { recursive: true, force: true });
   }
 }
+
+test('provisioning reports stages and streams only deployment output, without exposing credentials', async () => {
+  await provisioningFixture(async ({ invoke, options, logs, cloud }) => {
+    cloud.queue = true;
+    const execute = options.execute;
+    options.execute = async (command, args, commandOptions) => {
+      if (args[2] === 'deploy') {
+        assert.equal(typeof commandOptions.onOutput, 'function');
+        commandOptions.onOutput('stdout', '#1 building Sand');
+        commandOptions.onOutput('stdout', 'box image\n');
+        commandOptions.onOutput('stderr', '\u001b[32mPushing image\u001b[0m\r');
+        commandOptions.onOutput('stdout', 'Image pushed'); // no final newline
+      } else assert.equal(commandOptions.onOutput, undefined, 'non-deployment output must stay captured');
+      return execute(command, args, commandOptions);
+    };
+    await invoke();
+    for (const stage of ['Checking saved deployment binding', 'Checking Cloudflare D1 databases', 'Checking Cloudflare Queue', 'Applying D1 migrations', 'Deploying Worker, Workflow and Sandbox image', 'Checking deployed Worker health', 'Uploading runtime secrets (output hidden)', 'Registering repository in D1']) {
+      assert.ok(logs.some(line => line.startsWith(`→ ${stage}`)), stage);
+      assert.ok(logs.some(line => line.startsWith(`✓ ${stage}`)), stage);
+    }
+    assert.ok(logs.includes('  #1 building Sandbox image'));
+    assert.ok(logs.includes('  Pushing image'));
+    assert.ok(logs.includes('  Image pushed'));
+    assert.ok(!logs.join('\n').includes('\u001b'));
+    assert.ok(!logs.join('\n').includes(credentials.privateKey));
+    assert.ok(!logs.join('\n').includes(credentials.webhookSecret));
+  });
+});
 
 test('provisioning resumes idempotently and uses private stdin secrets, packaged assets, cron and bindings', async () => {
   await provisioningFixture(async ({ invoke, cloud, calls, configs, state, url, assetsDir }) => {
@@ -179,6 +209,47 @@ test('missing workers.dev registration explains onboarding and provisioning resu
   });
 });
 
+test('Workers Paid requirement explains the billing blocker and preserves resumable provisioning', async () => {
+  await provisioningFixture(async ({ invoke, cloud, logs }) => {
+    const failure = new Error('You must be on a paid plan to use Containers.');
+    cloud.deployError = failure;
+    await assert.rejects(invoke(), error => {
+      assert.match(error.message, /Workers Paid plan \(\$5\/month/);
+      assert.match(error.message, /separate from a website/);
+      assert.match(error.message, /Then retry:\n  shrimp init/);
+      assert.equal(error.cause, failure);
+      return true;
+    });
+    assert.ok(logs.some(line => line.startsWith('✗ Deploying Worker')));
+    delete cloud.deployError;
+    await invoke();
+    assert.equal(cloud.databases.length, 1);
+  });
+});
+
+test('Wrangler Containers endpoint error without API body becomes an actionable CLI error', async () => {
+  await provisioningFixture(async ({ invoke, cloud, state, calls }) => {
+    const failure = new Error(`✘ [ERROR] A request to the Cloudflare API (/accounts/${state.accountId}/containers/me) failed.`);
+    cloud.deployError = failure;
+    await assert.rejects(invoke(), error => {
+      assert.match(error.message, /^Cloudflare Containers access check failed\./);
+      assert.match(error.message, /Workers Paid plan \(\$5\/month/);
+      assert.ok(error.message.includes(`https://dash.cloudflare.com/${state.accountId}/workers/plans`));
+      assert.match(error.message, /If Workers Paid is already active/);
+      assert.match(error.message, /shrimp auth login cloudflare/);
+      assert.equal(error.cause, failure);
+      const rendered = formatError(error.message);
+      assert.match(rendered, /Unable to continue/);
+      assert.match(rendered, /What needs attention/);
+      assert.match(rendered, /How to fix/);
+      assert.match(rendered, /Resume setup/);
+      assert.match(rendered, /shrimp init/);
+      return true;
+    });
+    assert.ok(!calls.some(call => call.args[0] === 'secret'), 'failed deployment must not continue to upload credentials');
+  });
+});
+
 test('unrelated deployment errors are preserved', async () => {
   await provisioningFixture(async ({ invoke, cloud }) => {
     const failure = new Error('Cloudflare authentication failed');
@@ -206,7 +277,7 @@ test('onboarding activation decline is resumable and a confirmed deployment skip
     const client = { request: async route => ({ data: route === 'GET /repos/{owner}/{repo}' ? { id: 789 } : {} }) };
     const app = {
       octokit: { request: async (route, parameters) => {
-        if (route === 'GET /repos/{owner}/{repo}/installation') return { data: { id: 456, permissions: { issues: 'write', contents: 'read' } } };
+        if (route === 'GET /repos/{owner}/{repo}/installation') return { data: { id: 456, permissions: { issues: 'write', contents: 'write', pull_requests: 'write' } } };
         if (route === 'GET /app') return { data: { events: ['issues'] } };
         if (route === 'PATCH /app/hook/config') hookUrl = parameters.url;
         else assert.equal(route, 'GET /app/hook/config');
@@ -246,7 +317,7 @@ test('infrastructure deploys and passes health before App creation; bootstrap an
         assert.equal(calls.some(call => call.args[0] === 'deploy'), true);
         if (route === 'GET /app/hook/config') return { data: { url: target } };
         if (route === 'GET /app') return { data: { events: ['issues'] } };
-        if (route === 'GET /repos/{owner}/{repo}/installation') return { data: { id: 456, permissions: { issues: 'write', contents: 'read' } } };
+        if (route === 'GET /repos/{owner}/{repo}/installation') return { data: { id: 456, permissions: { issues: 'write', contents: 'write', pull_requests: 'write' } } };
         assert.fail(`Unexpected App call: ${route}`);
       } },
       getInstallationOctokit: async () => ({ request: async route => {
@@ -350,7 +421,7 @@ test('manifest provenance skips PATCH only when the actual hook still matches', 
 test('GitHub chooses repository-specific installation and provides manual missing event guidance', async () => {
   const calls = []; const client = { request: async route => { assert.equal(route, 'GET /repos/{owner}/{repo}'); return { data: { id: 789 } }; } };
   let events = ['issues'];
-  let permissions = { issues: 'write', contents: 'read' };
+  let permissions = { issues: 'write', contents: 'write', pull_requests: 'write' };
   const app = {
     octokit: { request: async (route, parameters) => {
       calls.push({ route, parameters });
@@ -371,7 +442,8 @@ test('GitHub chooses repository-specific installation and provides manual missin
     assert.ok(error.message.indexOf('check Active') < error.message.indexOf('Subscribe to events, select Issues'));
     assert.match(error.message, new RegExp(`https://github.com/settings/apps/${credentials.slug}/permissions`));
     assert.match(error.message, /Issues → Read and write/);
-    assert.match(error.message, /Contents → Read-only/);
+    assert.match(error.message, /Contents → Read and write/);
+    assert.match(error.message, /Pull requests → Read and write/);
     assert.match(error.message, /Subscribe to events, select Issues, then save changes/);
     assert.match(error.message, /Approve any updated installation permissions for owner\/repo/);
     assert.match(error.message, /Then retry:\n  shrimp init/);
@@ -382,10 +454,10 @@ test('GitHub chooses repository-specific installation and provides manual missin
   permissions = { issues: 'read' };
   await assert.rejects(prepareGitHub(app, credentials, repository), error => {
     const missing = error.message.split('Missing requirements:\n')[1].split('\n\n')[0];
-    assert.equal(missing, '  • Issues: Read and write (installation permission)\n  • Contents: Read-only or higher (installation permission)');
+    assert.equal(missing, '  • Issues: Read and write (installation permission)\n  • Contents: Read and write (installation permission)\n  • Pull requests: Read and write (installation permission)');
     return true;
   });
-  permissions = { issues: 'write', contents: 'write' };
+  permissions = { issues: 'write', contents: 'write', pull_requests: 'write' };
   assert.equal((await prepareGitHub(app, credentials, repository)).repositoryId, 789);
 });
 

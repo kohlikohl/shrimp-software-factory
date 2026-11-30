@@ -1,4 +1,6 @@
 import { parseDocument } from 'yaml';
+import { parsePiConfig, type PiConfig } from './pi-config.js';
+export type { PiConfig } from './pi-config.js';
 
 export const DEFAULT_FACTORY_YAML = `version: 1
 
@@ -27,6 +29,7 @@ export interface FactoryConfig {
   execution: { maxConcurrentRuns: number; maxRetries: number };
   workflow: { preset: 'issue-to-pr' };
   approval: { merge: 'manual' };
+  pi?: PiConfig;
 }
 export class ConfigError extends Error {}
 function object(value: unknown, keys: string[], context: string): Record<string, unknown> {
@@ -47,7 +50,7 @@ export function parseConfig(source: string): FactoryConfig {
     if (document.errors.length || document.warnings.length) throw new Error('Invalid YAML');
     value = document.toJS({ maxAliasCount: 20 });
   } catch { throw new ConfigError('Invalid factory.yaml'); }
-  const root = object(value, ['version', 'triggers', 'execution', 'workflow', 'approval'], 'config');
+  const root = object(value, ['version', 'triggers', 'execution', 'workflow', 'approval', 'pi'], 'config');
   if (root.version !== 1) throw new ConfigError('Unsupported factory.yaml version');
   const triggers = object(root.triggers, ['issues'], 'triggers');
   const issues = object(triggers.issues, ['enabled', 'label'], 'triggers.issues');
@@ -67,5 +70,6 @@ export function parseConfig(source: string): FactoryConfig {
       maxRetries: integer(execution.maxRetries, 0, 10, 'maxRetries'),
     },
     workflow: { preset: 'issue-to-pr' }, approval: { merge: 'manual' },
+    ...('pi' in root ? { pi: parsePiConfig(root.pi) } : {}),
   };
 }

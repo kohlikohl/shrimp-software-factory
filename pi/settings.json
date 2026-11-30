@@ -1,0 +1,23 @@
+{
+  "defaultProvider": "openai",
+  "defaultModel": "gpt-6.1-sol",
+  "defaultThinkingLevel": "medium",
+  "defaultProjectTrust": "never",
+  "enableInstallTelemetry": false,
+  "enableAnalytics": false,
+  "packages": [
+    {
+      "source": "npm:@tintinweb/pi-subagents@0.22.1",
+      "extensions": ["src/index.ts"],
+      "skills": [],
+      "prompts": [],
+      "themes": []
+    },
+    {
+      "source": "npm:context-mode",
+      "extensions": ["pi/index.js"],
+      "skills": []
+    }
+  ],
+  "extensions": []
+}

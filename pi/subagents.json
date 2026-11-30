@@ -1,0 +1,15 @@
+{
+  "maxConcurrent": 3,
+  "maxConcurrentForeground": 3,
+  "defaultMaxTurns": 40,
+  "graceTurns": 5,
+  "maxSubagentDepth": 1,
+  "disableDefaultAgents": true,
+  "strictAgentFiles": true,
+  "workflowsEnabled": false,
+  "schedulingEnabled": false,
+  "worktreeIsolation": false,
+  "packageAgents": false,
+  "packageWorkflows": false,
+  "reportUsage": true
+}

@@ -6,7 +6,7 @@ import type { AuthProvider, AuthStatus } from './types.js';
 import type { CredentialStore } from '../storage.js';
 import { FileConfigStore } from '../storage.js';
 
-type OpenAICredential = { clientId: string; extAgentHostId: string; idToken: string; accessToken: string; refreshToken: string; expiresAt: number; scopes: string[]; subject: string; email?: string };
+export type OpenAICredential = { clientId: string; extAgentHostId: string; idToken: string; accessToken: string; refreshToken: string; expiresAt: number; scopes: string[]; subject: string; email?: string };
 type TokenResponse = { access_token?: string; refresh_token?: string; id_token?: string; expires_in?: number; scope?: string; token_type?: string };
 const issuer = 'https://auth.openai.com';
 const resource = 'https://api.openai.com/v1';
@@ -75,6 +75,8 @@ export class OpenAIProvider implements AuthProvider {
       let credential = await this.readCredential();
       if (!credential || !credential.clientId || !credential.extAgentHostId || !credential.refreshToken || !credential.subject) return undefined;
       if (!credential.scopes.includes(requiredScope)) return undefined;
+      // Once transferred, the Durable Object exclusively owns rotating refresh tokens.
+      if ((await this.store.get(this.id))?.config?.remoteDeployment) return credential;
       if (credential.expiresAt <= Date.now() + 60_000) credential = await this.refresh(credential);
       return credential;
     };
@@ -85,7 +87,11 @@ export class OpenAIProvider implements AuthProvider {
     catch { return false; }
   }
   async status(): Promise<AuthStatus> {
-    try { const c = await this.validCredential(); const verified = (await this.store.get(this.id))?.config?.modelAccessVerified === true; return { provider: this.id, authenticated: Boolean(c && verified), detail: c ? (verified ? `ChatGPT plan access verified${c.email ? ` (${c.email})` : ''}` : 'Sign-in saved; model access verification is pending') : 'Not authenticated or authorization expired' }; }
+    try {
+      const record = await this.store.get(this.id);
+      if (record?.config?.remoteDeployment) return { provider: this.id, authenticated: record.config.remoteProvisioned === true, detail: record.config.remoteProvisioned === true ? 'ChatGPT refresh managed by deployed credential broker (remote health not checked)' : 'ChatGPT transfer pending; rerun shrimp init' };
+      const c = await this.validCredential(); const verified = (await this.store.get(this.id))?.config?.modelAccessVerified === true; return { provider: this.id, authenticated: Boolean(c && verified), detail: c ? (verified ? `ChatGPT plan access verified${c.email ? ` (${c.email})` : ''}` : 'Sign-in saved; model access verification is pending') : 'Not authenticated or authorization expired' };
+    }
     catch { return { provider: this.id, authenticated: false, detail: 'Credentials expired, revoked, or need reauthentication' }; }
   }
   private async verifyModelAccess(credential: OpenAICredential): Promise<void> {
@@ -119,6 +125,12 @@ export class OpenAIProvider implements AuthProvider {
     finally { clearTimeout(timeout); }
   }
   async authenticate(options?: { force?: boolean }): Promise<void> {
+    const managed = (await this.store.get(this.id))?.config;
+    if (managed?.remoteDeployment) {
+      if (options?.force) throw new Error('OpenAI refresh is managed by the deployed broker. Reauthorization requires coordinated remote credential recovery; refusing a second rotating-token owner.');
+      if (managed.remoteProvisioned !== true) throw new Error('OpenAI transfer is pending. Rerun shrimp init to resume.');
+      return;
+    }
     let credential: OpenAICredential | undefined;
     try { credential = await this.validCredential(); } catch { credential = undefined; }
     if (credential && !options?.force) {
@@ -155,5 +167,9 @@ export class OpenAIProvider implements AuthProvider {
       console.log('✓ ChatGPT subscription connected and model access verified.');
     } catch (error) { clearTimeout(timeout); listener.server.close(); throw error; }
   }
-  async logout(): Promise<void> { await this.store.remove(this.id); }
+  async logout(): Promise<void> {
+    const record = await this.store.get(this.id);
+    if (record?.config?.remoteDeployment) console.log('Removing local credentials only. The deployed broker remains authorized; revoke plan access in OpenAI to stop remote use.');
+    await this.store.remove(this.id);
+  }
 }

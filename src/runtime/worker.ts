@@ -3,6 +3,8 @@ import { dispatch, log, recover } from './dispatcher.js';
 import { delivery, enqueue, repository } from './store.js';
 import type { Env, QueueEvent } from './types.js';
 export { FactoryWorkflow } from './workflow.js';
+export { Sandbox } from '@cloudflare/sandbox';
+export { OpenAICredentials } from './credentials.js';
 
 const LIMIT = 1024 * 1024;
 const ACTIONS = new Set(['opened', 'reopened', 'edited', 'labeled', 'unlabeled', 'closed']);
@@ -67,9 +69,9 @@ const worker: ExportedHandler<Env, QueueEvent> = {
     const path = new URL(request.url).pathname;
     if (request.method === 'GET' && path === '/health') {
       try {
-        const schema = await env.DB.prepare('SELECT version FROM runtime_schema WHERE version = 1').first<{ version: number }>();
+        const schema = await env.DB.prepare('SELECT version FROM runtime_schema WHERE version = 2').first<{ version: number }>();
         if (!schema) return json({ service: 'shrimp-factory', error: 'schema_not_ready' }, 503);
-        return json({ ok: true, service: 'shrimp-factory', schemaVersion: 1, deploymentId: env.DEPLOYMENT_ID ?? 'unknown' });
+        return json({ ok: true, service: 'shrimp-factory', schemaVersion: 2, deploymentId: env.DEPLOYMENT_ID ?? 'unknown' });
       } catch { return json({ service: 'shrimp-factory', error: 'database_unavailable' }, 503); }
     }
     if (request.method !== 'POST' || !['/webhook', '/webhooks/github'].includes(path)) return json({ error: 'not_found' }, 404);

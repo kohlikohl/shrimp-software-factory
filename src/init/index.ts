@@ -6,12 +6,12 @@ import { deploymentState, saveDeployment } from './state.js';
 import { provision, finalizeProvision, type ProvisionOptions } from './cloudflare.js';
 import { configureRepository, configureWebhook, createApp, describeWebhook, prepareGitHub, type GitHubApp } from './github.js';
 import { type Repository } from './process.js';
+import { progress } from './progress.js';
 
 export { detectRepository } from './process.js';
 export interface OnboardingOptions extends ProvisionOptions {
   cwd?: string;
   app?: GitHubApp;
-  log?: (message: string) => void;
   confirmWebhook?: (settingsUrl: string) => Promise<void>;
   authenticateGitHub?: (webhookUrl: string) => Promise<void>;
 }
@@ -32,6 +32,7 @@ export async function onboard(store: CredentialStore, repository: Repository, op
     throw new Error('This deployment is bound to an existing GitHub App. Restore its credentials before rerunning shrimp init; refusing to create a replacement App.');
   }
   log(`Provisioning ${state.id} in your Cloudflare account. Rerun shrimp init to resume if interrupted.`);
+  log('Sandbox deployment requires Workers Paid ($5/month plus usage beyond included allowances) and a running Docker daemon. The first image build/push can take several minutes.');
   const url = await provision(store, state, options);
   const webhookUrl = `${url}/webhooks/github`;
   if (options.authenticateGitHub) await options.authenticateGitHub(webhookUrl);
@@ -43,8 +44,8 @@ export async function onboard(store: CredentialStore, repository: Repository, op
   if (!credentials?.appId || !credentials.privateKey || !credentials.webhookSecret) throw new Error('Authenticate the GitHub App before finalizing deployment.');
   state = await deploymentState(store, accountId, credentials.appId);
   const app = options.app ?? createApp(credentials);
-  const access = await prepareGitHub(app, credentials, repository);
-  const manifestConfigured = await configureWebhook(app, credentials, webhookUrl);
+  const access = await progress('Checking GitHub App installation and repository permissions', () => prepareGitHub(app, credentials, repository), log);
+  const manifestConfigured = await progress('Configuring GitHub webhook', () => configureWebhook(app, credentials, webhookUrl), log);
   await finalizeProvision(store, state, credentials, repository, access.installationId, access.repositoryId, options);
   if (!manifestConfigured && state.webhookConfirmedUrl !== webhookUrl) {
     const settingsUrl = `https://github.com/settings/apps/${credentials.slug}`;
@@ -58,7 +59,7 @@ export async function onboard(store: CredentialStore, repository: Repository, op
     }
     await saveDeployment(store, state, { webhookConfirmedUrl: webhookUrl });
   }
-  await configureRepository(access.client, repository, repository.root ?? options.cwd ?? process.cwd());
-  log(`Shrimp deployed: ${url}\nRepository registered: ${repository.fullName}\nCommit and push factory.yaml (existing files were preserved).\nFirst run: add shrimp:ready to an open issue after pushing factory.yaml to the default branch.\nChatGPT refresh credentials remain local; no OpenAI credentials are uploaded because this runtime does not execute model calls yet.`);
+  await progress('Preparing repository labels and factory.yaml', () => configureRepository(access.client, repository, repository.root ?? options.cwd ?? process.cwd()), log);
+  log(`Shrimp deployed: ${url}\nRepository registered: ${repository.fullName}\nCommit and push factory.yaml (existing files were preserved).\nFirst run: add shrimp:ready to an open issue after pushing factory.yaml to the default branch.\nChatGPT OAuth refresh is managed by a private, serialized deployment credential broker when model authentication is configured. Agents receive only expiring access tokens; no API key or second login is required.`);
   return { url, deploymentId: state.id };
 }

@@ -1,6 +1,9 @@
 /// <reference types="@cloudflare/workers-types" />
 
 export interface Env {
+  SANDBOX: DurableObjectNamespace<import('@cloudflare/sandbox').Sandbox>;
+  OPENAI_CREDENTIALS: DurableObjectNamespace<import('./credentials.js').OpenAICredentials>;
+  OPENAI_OAUTH_SEED?: string;
   DB: D1Database;
   EVENTS: Queue<QueueEvent>;
   FACTORY_WORKFLOW: Workflow<WorkflowParams>;
@@ -35,6 +38,10 @@ export interface Run {
   attempt_count: number;
   cleanup_pending: number;
   config_json: string;
+  pr_url: string | null;
+  branch: string | null;
+  base: string | null;
+  outcome: string | null;
   created_at: number;
   updated_at: number;
 }

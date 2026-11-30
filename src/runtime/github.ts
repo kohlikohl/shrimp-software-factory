@@ -29,25 +29,31 @@ export async function appJwt(appId: string, pem: string, now = Date.now()): Prom
 export class GitHubError extends Error {
   constructor(public readonly status: number) { super(`GitHub API returned ${status}`); }
 }
-export interface Issue { state: string; labels: Array<{ name: string }>; pull_request?: unknown }
+export interface Issue { state: string; labels: Array<{ name: string }>; pull_request?: unknown; title?: string; body?: string | null }
+export interface PullRequest { html_url: string; number: number; head: { ref: string }; base: { ref: string } }
 
 export class GitHub {
-  private token?: { value: string; expires: number };
+  private tokens = new Map<boolean | string, { value: string; expires: number }>();
   constructor(private readonly env: Env, private readonly repo: Repository, private readonly request: typeof fetch = (...args) => fetch(...args)) {}
 
-  private async installationToken(): Promise<string> {
-    if (this.token && this.token.expires > Date.now() + 60_000) return this.token.value;
+  private async installationToken(write = false, gitOnly = false): Promise<string> {
+    const cacheKey = gitOnly ? `git:${write}` : write;
+    const token = this.tokens.get(cacheKey);
+    if (token && token.expires > Date.now() + 60_000) return token.value;
     const response = await this.request(`${API}/app/installations/${this.repo.installation_id}/access_tokens`, {
       method: 'POST', redirect: 'manual', headers: this.headers(await appJwt(this.env.GITHUB_APP_ID, this.env.GITHUB_PRIVATE_KEY)),
-      body: JSON.stringify({ repository_ids: [this.repo.repository_id], permissions: { contents: 'read', issues: 'write', metadata: 'read' } }),
+      body: JSON.stringify({ repository_ids: [this.repo.repository_id], permissions: gitOnly
+        ? { contents: write ? 'write' : 'read', metadata: 'read' }
+        : { contents: write ? 'write' : 'read', issues: 'write', pull_requests: 'write', metadata: 'read' } }),
     });
     if (!response.ok) throw new GitHubError(response.status);
     const body = await response.json() as { token: string; expires_at: string };
     const expires = Date.parse(body.expires_at);
     if (typeof body.token !== 'string' || !Number.isFinite(expires) || expires <= Date.now()) throw new Error('Invalid installation token response');
-    this.token = { value: body.token, expires };
+    this.tokens.set(cacheKey, { value: body.token, expires });
     return body.token;
   }
+  gitToken(write: boolean): Promise<string> { return this.installationToken(write, true); }
   private headers(token: string): Record<string, string> {
     return { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'shrimp-factory', 'Content-Type': 'application/json' };
   }
@@ -61,10 +67,22 @@ export class GitHub {
   }
   private get path(): string { return `/repos/${encodeURIComponent(this.repo.owner)}/${encodeURIComponent(this.repo.name)}`; }
   issue(number: number): Promise<Issue> { return this.call(`${this.path}/issues/${number}`); }
-  async config(): Promise<string> {
+  async metadata(): Promise<{ id: number; default_branch: string }> {
     const repo = await this.call<{ id: number; default_branch: string }>(this.path);
     if (repo.id !== this.repo.repository_id || !repo.default_branch) throw new Error('Repository identity mismatch');
-    const value = await this.call<unknown>(`${this.path}/contents/factory.yaml?ref=${encodeURIComponent(repo.default_branch)}`);
+    return repo;
+  }
+  async defaultBranch(): Promise<string> { return (await this.metadata()).default_branch; }
+  async baseSnapshot(): Promise<{ branch: string; sha: string }> {
+    const branch = await this.defaultBranch();
+    const commit = await this.call<{ sha: string }>(`${this.path}/commits/${encodeURIComponent(branch)}`);
+    if (!/^[0-9a-f]{40}$/i.test(commit.sha)) throw new Error('Invalid base commit');
+    return { branch, sha: commit.sha };
+  }
+  async config(): Promise<string> { return this.readFile('factory.yaml', await this.defaultBranch()); }
+  async readFile(path: string, ref: string): Promise<string> {
+    const encodedPath = path.split('/').map(encodeURIComponent).join('/');
+    const value = await this.call<unknown>(`${this.path}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`);
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ConfigError('Invalid factory.yaml response');
     const file = value as Record<string, unknown>;
     if (file.type !== 'file' || file.encoding !== 'base64' || !Number.isSafeInteger(file.size)
@@ -76,6 +94,26 @@ export class GitHub {
       if (bytes.byteLength > 64 * 1024) throw new ConfigError('factory.yaml exceeds 64 KiB');
       return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     } catch { throw new ConfigError('Invalid factory.yaml content'); }
+  }
+  async findPullRequest(branch: string): Promise<PullRequest | undefined> {
+    // Include closed/merged PRs: a retry must never create a replacement PR.
+    for (let page = 1; ; page++) {
+      const pulls = await this.call<PullRequest[]>(`${this.path}/pulls?state=all&head=${encodeURIComponent(`${this.repo.owner}:${branch}`)}&per_page=100&page=${page}`);
+      const found = pulls.find(pr => pr.head.ref === branch);
+      if (found) return found;
+      if (pulls.length < 100) return undefined;
+    }
+  }
+  async ensurePullRequest(branch: string, base: string, title: string, body: string): Promise<PullRequest> {
+    const existing = await this.findPullRequest(branch);
+    if (existing) return existing;
+    try { return await this.call<PullRequest>(`${this.path}/pulls`, 'POST', { head: branch, base, title, body }); }
+    catch (error) {
+      // A lost response or concurrent request may already have created the PR.
+      const created = await this.findPullRequest(branch);
+      if (created) return created;
+      throw error;
+    }
   }
   async ensureComment(number: number, marker: string, body: string): Promise<void> {
     // Paginate: the marker may no longer be among the most recent 100 comments.

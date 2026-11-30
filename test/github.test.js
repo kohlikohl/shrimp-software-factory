@@ -11,7 +11,7 @@ test('GitHub registration submits least-privilege permissions and an enabled Iss
     const html = await response.text();
     const serialized = html.match(/name="manifest" value="([^"]+)"/)[1];
     const submitted = JSON.parse(serialized.replaceAll('&lt;', '<').replaceAll('&quot;', '"').replaceAll('&amp;', '&'));
-    assert.deepEqual(submitted.default_permissions, { metadata: 'read', issues: 'write', contents: 'read' });
+    assert.deepEqual(submitted.default_permissions, { metadata: 'read', issues: 'write', contents: 'write', pull_requests: 'write' });
     assert.deepEqual(submitted.default_events, ['issues']);
     assert.equal(submitted.public, false);
     assert.equal(submitted.hook_attributes.active, true);

@@ -29,7 +29,8 @@ export async function prepareGitHub(app: GitHubApp, credentials: GitHubCredentia
   const missing = [
     !metadata.events?.includes('issues') && 'Issues event subscription',
     installation.permissions?.issues !== 'write' && 'Issues: Read and write (installation permission)',
-    !['read', 'write'].includes(installation.permissions?.contents) && 'Contents: Read-only or higher (installation permission)',
+    installation.permissions?.contents !== 'write' && 'Contents: Read and write (installation permission)',
+    installation.permissions?.pull_requests !== 'write' && 'Pull requests: Read and write (installation permission)',
   ].filter(Boolean);
   if (missing.length) {
     throw new Error([
@@ -48,7 +49,8 @@ export async function prepareGitHub(app: GitHubApp, credentials: GitHubCredentia
       `     ${settings}/permissions`,
       '     Under Repository permissions, set:',
       '     Issues → Read and write',
-      '     Contents → Read-only (Read and write is also accepted)',
+      '     Contents → Read and write',
+      '     Pull requests → Read and write',
       '  3. Under Subscribe to events, select Issues, then save changes.',
       `  4. Approve any updated installation permissions for ${repository.fullName}.`,
       `     ${settings}/installations`,

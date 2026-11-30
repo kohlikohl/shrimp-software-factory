@@ -19,7 +19,7 @@ export function createGitHubManifest(webhookUrl: string) {
     public: false,
     // Infrastructure is healthy first; early ping may fail until App secrets are uploaded.
     hook_attributes: { url: webhookUrl, active: true },
-    default_permissions: { metadata: 'read', issues: 'write', contents: 'read' },
+    default_permissions: { metadata: 'read', issues: 'write', contents: 'write', pull_requests: 'write' },
     default_events: ['issues'],
   };
 }

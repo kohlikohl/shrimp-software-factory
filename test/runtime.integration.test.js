@@ -18,6 +18,9 @@ test('production Worker bundle validates signed intake and D1 atomically admits 
   try {
     const id = 'shrimp-000000000000000000000000';
     const config = wranglerConfig({ id, accountId: '0'.repeat(32), appId: 1, databaseId: '00000000-0000-0000-0000-000000000000' });
+    // Exercise the production Worker bundle without requiring a local Docker daemon.
+    // The agent image has separate sandbox/build coverage; this test provisions no container.
+    config.containers = [];
     await writeFile(join(dir, 'wrangler.json'), JSON.stringify(config));
     execFileSync(process.execPath, [resolve('node_modules/wrangler/bin/wrangler.js'), 'deploy', '--dry-run', '--config', join(dir, 'wrangler.json'), '--outdir', join(dir, 'bundle')], {
       env: { ...process.env, WRANGLER_SEND_METRICS: 'false' }, stdio: 'pipe', timeout: 30000,
@@ -29,7 +32,7 @@ test('production Worker bundle validates signed intake and D1 atomically admits 
     let loseFirstCommentResponse = true;
     let runtimeYaml = DEFAULT_FACTORY_YAML;
     const runtimeOptions = {
-      modules: true, script: await readFile(join(dir, 'bundle', 'worker.js'), 'utf8'), compatibilityDate: '2026-04-01',
+      modules: true, script: await readFile(join(dir, 'bundle', 'worker.js'), 'utf8'), compatibilityDate: '2026-04-01', compatibilityFlags: ['nodejs_compat'],
       bindings: { GITHUB_WEBHOOK_SECRET: 'test-secret', GITHUB_APP_ID: '1', GITHUB_PRIVATE_KEY: privateKey, DEPLOYMENT_ID: id },
       outboundService: async request => {
         const url = new URL(request.url);
@@ -37,6 +40,7 @@ test('production Worker bundle validates signed intake and D1 atomically admits 
         assert.equal(url.origin, 'https://api.github.com');
         if (url.pathname.endsWith('/access_tokens')) return Response.json({ token: 'ephemeral-test-token', expires_at: new Date(Date.now() + 3600000).toISOString() });
         if (url.pathname === '/repos/owner/repo') return Response.json({ id: 1, default_branch: 'main' });
+        if (url.pathname === '/repos/owner/repo/commits/main') return Response.json({ sha: 'a'.repeat(40) });
         if (url.pathname.endsWith('/contents/factory.yaml')) return Response.json({ type: 'file', encoding: 'base64', content: Buffer.from(runtimeYaml).toString('base64'), size: Buffer.byteLength(runtimeYaml) });
         if (url.pathname.endsWith('/comments')) {
           if (request.method === 'POST') {
@@ -63,7 +67,7 @@ test('production Worker bundle validates signed intake and D1 atomically admits 
     // Bootstrap must be healthy before an App exists, while intake remains closed.
     mf = new Miniflare(convertV4MiniflareOptions({ ...runtimeOptions, bindings: { DEPLOYMENT_ID: id } }));
     let db = await mf.getD1Database('DB');
-    const sql = (await readFile('src/runtime/migrations/0001_runtime.sql', 'utf8')).replace(/--[^\n]*/g, '');
+    const sql = (await Promise.all(['0001_runtime.sql', '0002_execution.sql'].map(name => readFile(`src/runtime/migrations/${name}`, 'utf8')))).join('\n').replace(/--[^\n]*/g, '');
     await db.batch(sql.split(';').map(s => s.trim()).filter(Boolean).map(s => db.prepare(s)));
     const health = await (await mf.dispatchFetch('https://shrimp.test/health')).json();
     assert.equal(health.ok, true);
@@ -113,12 +117,15 @@ test('production Worker bundle validates signed intake and D1 atomically admits 
       if (['complete', 'errored', 'terminated'].includes(workflowStatus.status)) break;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
-    assert.equal(workflowStatus.status, 'complete', JSON.stringify({ workflowStatus, githubCalls, runs: await db.prepare('SELECT run_id,status,error FROM runs').all() }));
-    assert.equal((await db.prepare('SELECT status FROM runs WHERE run_id = ?').bind(admittedId).first()).status, 'completed');
+    // A real Workflow cannot succeed without a provisioned credential broker/sandbox.
+    // The focused lifecycle tests cover PR success at the execution boundary instead.
+    assert.equal(workflowStatus.status, 'errored', JSON.stringify({ workflowStatus, githubCalls, runs: await db.prepare('SELECT run_id,status,error FROM runs').all() }));
+    const unprovisioned = await db.prepare('SELECT status,error,pr_url,cleanup_pending FROM runs WHERE run_id = ?').bind(admittedId).first();
+    assert.deepEqual(unprovisioned, { status: 'failed', error: 'execution_failed', pr_url: null, cleanup_pending: 0 });
     assert.equal(comments.length, 1);
     assert.equal(githubCalls.filter(call => call === 'POST /repos/owner/repo/issues/3/comments').length, 1);
-    assert.match(comments[0].body, /Workflow initialized successfully/);
-    assert.equal(labelCalls.filter(call => call.method === 'POST').length, 1);
+    assert.match(comments[0].body, /Shrimp has picked up this issue/);
+    assert.equal(labelCalls.filter(call => call.method === 'POST').length, 2);
     assert.equal(labelCalls.filter(call => call.method === 'DELETE').length, 1);
     assert.equal(labelCalls.some(call => /shrimp%3A(?:done|review)/.test(call.path)), false);
     // A terminal GitHub failure must persist failure and clean up with the real Workflow engine.
@@ -133,7 +140,7 @@ test('production Worker bundle validates signed intake and D1 atomically admits 
     assert.equal(workflowStatus.status, 'errored');
     const failure = await db.prepare('SELECT status,error,cleanup_pending FROM runs WHERE run_id = ?').bind(second).first();
     assert.equal(failure.status, 'failed');
-    assert.equal(failure.error, 'workflow_step_failed');
+    assert.equal(failure.error, 'preparation_failed');
     assert.equal(failure.cleanup_pending, 0);
     assert.equal(labelCalls.some(call => call.body?.labels?.includes('shrimp:failed')), true);
     assert.equal(labelCalls.some(call => call.body?.labels?.some(label => ['shrimp:done', 'shrimp:review'].includes(label))), false);

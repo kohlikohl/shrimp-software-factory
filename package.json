@@ -8,7 +8,8 @@
   },
   "files": [
     "dist",
-    "schemas"
+    "schemas",
+    "pi"
   ],
   "scripts": {
     "build": "node scripts/build.mjs",
@@ -18,6 +19,7 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
+    "@cloudflare/sandbox": "0.12.14",
     "@inquirer/prompts": "^7.5.0",
     "@octokit/app": "^16.1.4",
     "commander": "^14.0.0",

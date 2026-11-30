@@ -1,5 +1,6 @@
 import { ConfigError, LABELS, parseConfig, type FactoryConfig } from './config.js';
 import { GitHub, GitHubError, type Issue } from './github.js';
+import { destroyRunSandbox } from './execution.js';
 import { admit, createRun, delivery, enqueue, finishDelivery, repository, run, terminal, workflowId } from './store.js';
 import type { Delivery, Env, Run } from './types.js';
 
@@ -87,6 +88,9 @@ export async function startRun(env: Env, id: string): Promise<void> {
 }
 
 export async function cleanupRun(env: Env, item: Run): Promise<void> {
+  // Destroy first, even when a disabled repository is no longer accessible.
+  // The runner treats an already-absent sandbox as successfully cleaned up.
+  await destroyRunSandbox(env, item.run_id);
   const repo = await repository(env, item.repository_id);
   if (repo) {
     const github = new GitHub(env, repo);
@@ -120,7 +124,10 @@ export async function recover(env: Env): Promise<void> {
     if (item.status === 'starting') { await startRun(env, item.run_id); return; }
     const instance = await env.FACTORY_WORKFLOW.get(item.workflow_instance_id);
     const status = await instance.status();
-    if (status.status === 'complete') await terminal(env, item.run_id, 'completed');
+    if (status.status === 'complete') {
+      if (item.pr_url && item.branch && item.base && item.outcome === 'pr_created') await terminal(env, item.run_id, 'completed');
+      else await terminal(env, item.run_id, 'failed', 'workflow_completed_without_pr');
+    }
     else if (status.status === 'errored' || status.status === 'terminated') await terminal(env, item.run_id, 'failed', 'workflow_terminated');
     else if (status.status === 'unknown') throw new Error('Unknown Workflow instance');
   });

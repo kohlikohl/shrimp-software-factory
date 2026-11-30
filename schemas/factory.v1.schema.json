@@ -7,6 +7,7 @@
   "required": ["version", "triggers", "execution", "workflow", "approval"],
   "properties": {
     "version": { "const": 1 },
+    "pi": { "$ref": "#/$defs/pi" },
     "triggers": {
       "type": "object", "additionalProperties": false, "required": ["issues"],
       "properties": {
@@ -37,6 +38,78 @@
     "approval": {
       "type": "object", "additionalProperties": false, "required": ["merge"],
       "properties": { "merge": { "const": "manual" } }
+    }
+  },
+  "$defs": {
+    "path": {
+      "type": "string", "minLength": 1, "maxLength": 240,
+      "pattern": "^(?!.*(?:^|/)(?:\\.{1,2}(?:/|$)|\\.git))([A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+$"
+    },
+    "textSource": {
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["inline"], "properties": { "inline": { "type": "string", "minLength": 1, "maxLength": 262144, "pattern": "^(?=[\\s\\S]*\\S)[^\\u0000]*$" } } },
+        { "type": "object", "additionalProperties": false, "required": ["file"], "properties": { "file": { "$ref": "#/$defs/path" } } }
+      ]
+    },
+    "npmSource": { "type": "string", "pattern": "^npm:(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(?:@[A-Za-z0-9._~^*+-]+)?$" },
+    "resourceList": {
+      "type": "array", "maxItems": 100,
+      "items": { "type": "string", "minLength": 1, "maxLength": 241, "pattern": "^[!+-]?(?!\\.{1,2}(?:/|$)|\\.git)(?!.*\\/(?:\\.{1,2}(?:/|$)|\\.git))([A-Za-z0-9_.*?-]+/)*[A-Za-z0-9_.*?-]+$" }
+    },
+    "pi": {
+      "type": "object", "additionalProperties": false,
+      "description": "Trusted base-repository configuration only. Never load these values or referenced files from an issue branch. Resource lists replace defaults; false or [] disables defaults.",
+      "properties": {
+        "settings": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "defaultProvider": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[^\\s\\u0000-\\u001f]+$" },
+            "defaultModel": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[^\\s\\u0000-\\u001f]+$" },
+            "defaultThinkingLevel": { "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"] }
+          }
+        },
+        "systemPrompt": { "$ref": "#/$defs/textSource" },
+        "packages": {
+          "oneOf": [
+            { "const": false },
+            {
+              "type": "array", "maxItems": 100,
+              "items": {
+                "oneOf": [
+                  { "$ref": "#/$defs/npmSource" },
+                  {
+                    "type": "object", "additionalProperties": false, "required": ["source"],
+                    "properties": {
+                      "source": { "$ref": "#/$defs/npmSource" },
+                      "extensions": { "$ref": "#/$defs/resourceList" },
+                      "skills": { "$ref": "#/$defs/resourceList" },
+                      "prompts": { "$ref": "#/$defs/resourceList" },
+                      "themes": { "$ref": "#/$defs/resourceList" }
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "extensions": {
+          "oneOf": [
+            { "const": false },
+            { "type": "array", "maxItems": 100, "items": { "allOf": [{ "$ref": "#/$defs/path" }, { "pattern": "\\.(ts|js|mjs|cjs)$" }] } }
+          ]
+        },
+        "extensionConfigFiles": {
+          "type": "object", "maxProperties": 100,
+          "propertyNames": { "pattern": "^[A-Za-z0-9_-]+\\.json$", "not": { "pattern": "^(?:[sS][eE][tT][tT][iI][nN][gG][sS]|[aA][uU][tT][hH]|[mM][oO][dD][eE][lL][sS]|[tT][rR][uU][sS][tT]|[kK][eE][yY][bB][iI][nN][dD][iI][nN][gG][sS]|[mM][cC][pP])\\.json$" } },
+          "additionalProperties": { "$ref": "#/$defs/textSource" }
+        },
+        "agents": {
+          "oneOf": [
+            { "const": false },
+            { "type": "object", "maxProperties": 100, "propertyNames": { "pattern": "^[A-Za-z0-9_-]+\\.md$" }, "additionalProperties": { "$ref": "#/$defs/textSource" } }
+          ]
+        }
+      }
     }
   }
 }

@@ -10,17 +10,18 @@ import { admit, createRun, workflowId } from '../../../dist/runtime/store.js';
 import { dispatch, recover, startRun } from '../../../dist/runtime/dispatcher.js';
 import { appJwt, GitHub, GitHubError } from '../../../dist/runtime/github.js';
 
-const sql = await readFile(new URL('../migrations/0001_runtime.sql', import.meta.url), 'utf8');
+const sql = await readFile(new URL('../migrations/0001_runtime.sql', import.meta.url), 'utf8')
+  + '\n' + await readFile(new URL('../migrations/0002_execution.sql', import.meta.url), 'utf8');
 const bundle = await build({
   entryPoints: [fileURLToPath(new URL('../worker.ts', import.meta.url))], bundle: true, write: false,
-  format: 'esm', platform: 'browser', target: 'es2022', external: ['cloudflare:workers'],
+  format: 'esm', platform: 'browser', target: 'es2022', external: ['cloudflare:workers', 'node:*'],
 });
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
 const { privateKey: pkcs1 } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs1', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
 
 async function fixture(t, overrides = {}) {
   const mf = new Miniflare(convertV4MiniflareOptions({ name: 'runtime-test', modules: true, script: bundle.outputFiles[0].text,
-    compatibilityDate: '2025-04-01', d1Databases: { DB: 'test-db' }, queueProducers: { EVENTS: 'events' },
+    compatibilityDate: '2026-04-01', compatibilityFlags: ['nodejs_compat'], d1Databases: { DB: 'test-db' }, queueProducers: { EVENTS: 'events' },
     bindings: { GITHUB_WEBHOOK_SECRET: 'test-secret', GITHUB_APP_ID: '123', GITHUB_PRIVATE_KEY: privateKey, DEPLOYMENT_ID: 'test-deployment' },
     ...overrides,
   }));
@@ -93,7 +94,9 @@ test('native Worker health checks migration and reveals no secrets', async t => 
   const { mf, DB } = await fixture(t);
   const response = await mf.dispatchFetch('https://factory.test/health');
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { ok: true, service: 'shrimp-factory', schemaVersion: 1, deploymentId: 'test-deployment' });
+  assert.deepEqual(await response.json(), { ok: true, service: 'shrimp-factory', schemaVersion: 2, deploymentId: 'test-deployment' });
+  await DB.prepare('DELETE FROM runtime_schema WHERE version = 2').run();
+  assert.equal((await mf.dispatchFetch('https://factory.test/health')).status, 503, 'Phase 2 schema alone is not execution-ready');
   await DB.prepare('DROP TABLE runtime_schema').run();
   assert.equal((await mf.dispatchFetch('https://factory.test/health')).status, 503);
 });
