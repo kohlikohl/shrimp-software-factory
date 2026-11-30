@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
-import { executeIssue, featureBranch, publishIssueBranch, shellQuote } from '../dist/runtime/execution.js';
+import { executeIssue, featureBranch, publishIssueBranch, sandboxId, shellQuote } from '../dist/runtime/execution.js';
 import { DEFAULT_FACTORY_YAML, parseConfig } from '../dist/runtime/config.js';
 import { AGENT_SCRIPT } from '../dist/runtime/agent-script.js';
 
@@ -140,6 +140,63 @@ test('agent failure kills child processes and removes access credential without 
   assert.ok(f.commands.some(c => c.command.includes('rm -f /opt/shrimp/agent/auth.json')));
   assert.ok(!f.commands.some(c => c.command.includes('commit -m') || c.command.includes(' push ')));
 });
+test('sandbox IDs preserve legacy short names and bound long execution/publication identities', async () => {
+  for (const id of ['run1', 'run1-publish', 'a'.repeat(63)]) assert.equal(await sandboxId(id), id);
+  const run = 'factory-9ca0cecc735942d55a686886b80bd3625ed824abfd506497aa61e97e806363cb';
+  const execution = await sandboxId(run), publication = await sandboxId(`${run}-publish`);
+  assert.match(execution, /^shrimp-[a-f0-9]{56}$/);
+  assert.match(publication, /^shrimp-[a-f0-9]{56}$/);
+  assert.notEqual(execution, publication);
+  assert.equal(await sandboxId(run), execution);
+  assert.equal(await sandboxId(`${run}-publish`), publication);
+  assert.notEqual(await sandboxId(`${run.slice(0, -1)}d`), execution);
+  assert.equal((await sandboxId('a'.repeat(64))).length, 63);
+});
+
+test('real sandbox boundary shares bounded IDs across execution, publication and cleanup', async t => {
+  const { build } = await import('esbuild');
+  const bundled = await build({
+    entryPoints: ['src/runtime/execution.ts'], bundle: true, write: false, format: 'esm', platform: 'node',
+    banner: { js: `import { createRequire } from 'node:module'; const require = createRequire(${JSON.stringify(import.meta.url)});` },
+    plugins: [{ name: 'sandbox-boundary', setup(builder) {
+      builder.onResolve({ filter: /^@cloudflare\/sandbox$/ }, () => ({ path: 'sandbox', namespace: 'mock' }));
+      builder.onResolve({ filter: /^cloudflare:workers$/ }, () => ({ path: 'workers', namespace: 'mock' }));
+      builder.onLoad({ filter: /.*/, namespace: 'mock' }, ({ path }) => ({ contents: path === 'sandbox'
+        ? 'export const getSandbox = (binding, id, options) => binding(id, options);'
+        : 'export class DurableObject {}' }));
+    } }],
+  });
+  const boundary = await import(`data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`);
+  const f = fixture(t), ids = [], destroyed = [];
+  const run = 'factory-9ca0cecc735942d55a686886b80bd3625ed824abfd506497aa61e97e806363cb';
+  const execution = await sandboxId(run), publication = await sandboxId(`${run}-publish`);
+  const sandbox = f.services.sandbox;
+  delete f.services.sandbox;
+  f.env.SANDBOX = async (id, options) => {
+    assert.ok(id.length <= 63);
+    assert.deepEqual(options, { normalizeId: true });
+    assert.ok(id === execution || id === publication);
+    ids.push(id);
+    const box = await sandbox(f.env, id === publication ? 'run1-publish' : 'run1');
+    return { ...box, async destroy() { destroyed.push(id); } };
+  };
+  const result = await boundary.executeIssue(f.env, run, f.repo, { title: 'Fix it' }, f.config, f.services);
+  await boundary.publishIssueBranch(f.env, run, f.repo, result.branch, f.services);
+  await boundary.destroyRunSandbox(f.env, run);
+  assert.deepEqual(ids, [execution, execution, publication, execution, publication]);
+  assert.deepEqual(destroyed.sort(), [execution, publication].sort());
+  assert.equal(result.branch, `shrimp/issue-7-${run}`);
+
+  // A failed destroy must not prevent attempting the other sandbox.
+  destroyed.length = 0;
+  f.env.SANDBOX = id => ({ async destroy() {
+    destroyed.push(id);
+    if (id === execution) throw new Error('transient destroy failure');
+  } });
+  await assert.rejects(boundary.destroyRunSandbox(f.env, run), /Sandbox cleanup failed/);
+  assert.deepEqual(destroyed.sort(), [execution, publication].sort());
+});
+
 test('branch identity and shell quoting reject publication injection', async t => {
   assert.equal(shellQuote("a'b"), "'a'\\''b'");
   assert.throws(() => featureBranch(7, 'run;evil'), /identity/);

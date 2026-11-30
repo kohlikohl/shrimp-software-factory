@@ -6,7 +6,7 @@ import { GitHub } from '../../../dist/runtime/github.js';
 import { DEFAULT_FACTORY_YAML } from '../../../dist/runtime/config.js';
 
 const bundled = await build({
-  entryPoints: [fileURLToPath(new URL('../workflow.ts', import.meta.url))], bundle: true, write: false,
+  stdin: { contents: "export { FactoryWorkflow } from './workflow.ts'; export { cleanupRun } from './dispatcher.ts';", resolveDir: fileURLToPath(new URL('..', import.meta.url)) }, bundle: true, write: false,
   format: 'esm', platform: 'node', banner: { js: `import { createRequire } from 'node:module'; const require = createRequire(${JSON.stringify(import.meta.url)});` }, plugins: [{ name: 'workflow-mocks', setup(builder) {
     builder.onResolve({ filter: /^cloudflare:workers$/ }, () => ({ path: 'workers', namespace: 'mock' }));
     builder.onResolve({ filter: /\/execution\.js$/ }, () => ({ path: 'execution', namespace: 'mock' }));
@@ -15,7 +15,7 @@ const bundled = await build({
       : 'export const executeIssue = (...args) => globalThis.__lifecycle.execute(...args); export const publishIssueBranch = (...args) => globalThis.__lifecycle.publish(...args); export const destroyRunSandbox = (...args) => globalThis.__lifecycle.destroy(...args);' }));
   } }],
 });
-const { FactoryWorkflow } = await import(`data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`);
+const { FactoryWorkflow, cleanupRun } = await import(`data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`);
 
 for (const failExecution of [false, true]) test(`workflow ${failExecution ? 'classifies execution failure and cleans up' : 'freezes inputs and persists PR before completion'}`, async t => {
   const item = { run_id: 'run1', repository_id: 1, issue_number: 7, delivery_id: 'delivery', status: 'running', config_json: DEFAULT_FACTORY_YAML, cleanup_pending: 0 };
@@ -72,6 +72,56 @@ for (const failExecution of [false, true]) test(`workflow ${failExecution ? 'cla
   assert.match(body, /Closes #7/); assert.ok(!body.includes('<script>')); assert.match(body, /Validation/);
   assert.ok(requests.some(r => r.init.body?.includes('shrimp:review')));
   assert.ok(sqls.findIndex(sql => sql.includes('SET pr_url')) < sqls.findIndex(sql => sql.includes('SET status = ?')));
+});
+
+for (const failure of ['destroy', 'remove', 'add']) test(`cleanup retries independently after ${failure} failure`, async t => {
+  const item = { run_id: 'run1', repository_id: 1, issue_number: 7, status: 'failed', cleanup_pending: 1 };
+  const repo = { repository_id: 1, installation_id: 2, owner: 'owner', name: 'repo' };
+  let failing = true, destroyed = 0, cleared = 0;
+  const env = { DB: { prepare(sql) { return {
+    bind() { return this; },
+    async first() { return repo; },
+    async run() {
+      assert.match(sql, /SET cleanup_pending = 0/);
+      cleared++; item.cleanup_pending = 0;
+    },
+  }; } } };
+  globalThis.__lifecycle = { async destroy(_env, id) {
+    assert.equal(id, item.run_id); destroyed++;
+    if (failing && failure === 'destroy') throw new Error('destroy unavailable');
+  } };
+  t.after(() => delete globalThis.__lifecycle);
+  const { generateKeyPairSync } = await import('node:crypto');
+  env.GITHUB_APP_ID = '123'; env.GITHUB_PRIVATE_KEY = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const labels = [];
+  t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
+    if (url.endsWith('/access_tokens')) return Response.json({ token: 'token', expires_at: new Date(Date.now() + 3600000).toISOString() });
+    if (init.method === 'DELETE') {
+      assert.match(url, /\/labels\/shrimp%3Ain-progress$/);
+      labels.push('remove');
+    } else {
+      assert.equal(init.method, 'POST');
+      assert.deepEqual(JSON.parse(init.body), { labels: ['shrimp:failed'] });
+      labels.push('add');
+    }
+    return Response.json({}, { status: failing && failure === labels.at(-1) ? 500 : 200 });
+  });
+  await assert.rejects(cleanupRun(env, item), error => {
+    assert.ok(error instanceof AggregateError);
+    assert.equal(error.errors.length, 1);
+    return true;
+  });
+  assert.equal(destroyed, 1);
+  assert.deepEqual(labels, ['remove', 'add']);
+  assert.equal(item.cleanup_pending, 1);
+  assert.equal(cleared, 0);
+
+  failing = false;
+  await cleanupRun(env, item);
+  assert.equal(destroyed, 2);
+  assert.deepEqual(labels, ['remove', 'add', 'remove', 'add']);
+  assert.equal(item.cleanup_pending, 0);
+  assert.equal(cleared, 1);
 });
 
 test('PR retry finds closed PR and never posts another', async () => {

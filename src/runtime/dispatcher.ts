@@ -88,15 +88,21 @@ export async function startRun(env: Env, id: string): Promise<void> {
 }
 
 export async function cleanupRun(env: Env, item: Run): Promise<void> {
-  // Destroy first, even when a disabled repository is no longer accessible.
-  // The runner treats an already-absent sandbox as successfully cleaned up.
-  await destroyRunSandbox(env, item.run_id);
-  const repo = await repository(env, item.repository_id);
-  if (repo) {
-    const github = new GitHub(env, repo);
-    await github.removeLabel(item.issue_number, LABELS.running);
-    if (item.status === 'failed') await github.addLabel(item.issue_number, LABELS.failed);
+  const errors: unknown[] = [];
+  async function attempt(action: () => Promise<void>): Promise<void> {
+    try { await action(); } catch (error) { errors.push(error); }
   }
+  // Each cleanup action is independent: a teardown or label failure must not
+  // prevent the others. Already-absent sandboxes are successfully cleaned up.
+  await attempt(() => destroyRunSandbox(env, item.run_id));
+  await attempt(async () => {
+    const repo = await repository(env, item.repository_id);
+    if (!repo) return;
+    const github = new GitHub(env, repo);
+    await attempt(() => github.removeLabel(item.issue_number, LABELS.running));
+    if (item.status === 'failed') await attempt(() => github.addLabel(item.issue_number, LABELS.failed));
+  });
+  if (errors.length) throw new AggregateError(errors, 'Run cleanup failed');
   await env.DB.prepare('UPDATE runs SET cleanup_pending = 0 WHERE run_id = ?').bind(item.run_id).run();
 }
 

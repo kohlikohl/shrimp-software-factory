@@ -19,9 +19,16 @@ export function featureBranch(issue: number, id: string): string {
   if (!Number.isSafeInteger(issue) || issue < 1 || !/^[a-zA-Z0-9_-]{1,100}$/.test(id)) throw new Error('Invalid run identity');
   return `shrimp/issue-${issue}-${id}`;
 }
+/** Keep existing short identities addressable; bound long logical IDs at the SDK boundary. */
+export async function sandboxId(id: string): Promise<string> {
+  if (id.length <= 63) return id;
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(id));
+  const hex = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+  return `shrimp-${hex.slice(0, 56)}`;
+}
 async function sandboxFor(env: Env, id: string): Promise<RunSandbox> {
   const { getSandbox } = await import('@cloudflare/sandbox');
-  return getSandbox(env.SANDBOX, id, { normalizeId: true });
+  return getSandbox(env.SANDBOX, await sandboxId(id), { normalizeId: true });
 }
 export async function destroyRunSandbox(env: Env, id: string): Promise<void> {
   // Older deployments/test fixtures can have no sandbox binding and no allocation.

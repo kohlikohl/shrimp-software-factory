@@ -41,7 +41,7 @@ approval:
   merge: manual
 ```
 
-The versioned parser rejects malformed YAML and unsupported configuration; the editor-facing schema is `schemas/factory.v1.schema.json`. Concurrency is bounded to 1–10 and retries to 0–10. Retry limits apply to durable Workflow steps, not new run records. Future configuration features require an explicit schema extension/version rather than silently accepting unknown keys. Configuration is repository-specific, contains no credentials, and cannot change enforced lifecycle labels or provider security policies. `issue-to-pr` is the execution preset. Pi defaults are version-controlled under [`pi/`](pi/README.md) and included in the npm distribution.
+The versioned parser rejects malformed YAML and unsupported configuration; the editor-facing schema is `schemas/factory.v1.schema.json`. Concurrency is bounded to 1–10 and retries to 0–10. Retry limits apply to deterministic durable Workflow steps (such as publication, notifications, and cleanup), not new run records. Agent execution is attempted once and is not automatically retried, to avoid repeating untrusted side effects. Future configuration features require an explicit schema extension/version rather than silently accepting unknown keys. Configuration is repository-specific, contains no credentials, and cannot change enforced lifecycle labels or provider security policies. `issue-to-pr` is the execution preset. Pi defaults are version-controlled under [`pi/`](pi/README.md) and included in the npm distribution.
 
 ## Pi runtime configuration
 
