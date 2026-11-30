@@ -33,11 +33,34 @@ let lastAssistant;
 let turns = 0;
 let limitExceeded = false;
 const emit = event => process.stdout.write(JSON.stringify(event) + '\n');
+const toolCategories = new Map();
+function categoryFor(name, args) {
+  if (name === 'Agent') return args?.subagent_type === 'reviewer' ? 'review' : 'delegation';
+  if (name === 'get_subagent_result') return 'delegation';
+  const source = name === 'bash' ? args?.command
+    : name === 'ctx_execute' ? args?.code
+    : name === 'ctx_batch' && Array.isArray(args?.commands) ? args.commands.filter(value => typeof value === 'string').join('\n') : undefined;
+  if (typeof source !== 'string') return undefined;
+  // Derive a fixed label only; never send command text or arguments to the host.
+  const command = source.slice(0, 16000);
+  if (/\b(npm\s+(ci|install)|pnpm\s+(install|i)|yarn\s+install|pip\s+install|bun\s+install)\b/.test(command)) return 'dependencies';
+  if (/\b(npm\s+(test|run\s+(test|lint|typecheck|build))|pnpm\s+(test|lint|typecheck|build)|pytest|vitest|jest|cargo\s+test|go\s+test|node\s+--test)\b/.test(command)) return 'validation';
+  return undefined;
+}
 const unsubscribe = session.subscribe(event => {
   // Metadata only: neither tool arguments/output nor raw provider errors may
   // enter Worker logs (they can contain credentials or arbitrary issue content).
-  if (event.type === 'tool_execution_start') emit({ type: event.type, tool: event.toolName });
-  if (event.type === 'tool_execution_end') emit({ type: event.type, tool: event.toolName, error: event.isError });
+  if (event.type === 'tool_execution_start') {
+    const category = categoryFor(event.toolName, event.args);
+    toolCategories.set(event.toolCallId, category);
+    emit({ type: event.type, tool: event.toolName, category });
+  }
+  if (event.type === 'tool_execution_end') {
+    emit({ type: event.type, tool: event.toolName, category: toolCategories.get(event.toolCallId), error: event.isError });
+    toolCategories.delete(event.toolCallId);
+  }
+  if (event.type === 'auto_retry_start') emit({ type: 'retry_start' });
+  if (event.type === 'auto_retry_end') emit({ type: 'retry_end', error: event.success === false });
   if (event.type === 'message_end' && event.message.role === 'assistant') {
     lastAssistant = event.message;
     emit({ type: 'assistant_turn', turn: ++turns, stopReason: event.message.stopReason });

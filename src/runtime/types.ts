@@ -43,5 +43,6 @@ export interface Run {
   base: string | null;
   outcome: string | null;
   created_at: number;
+  started_at: number | null;
   updated_at: number;
 }

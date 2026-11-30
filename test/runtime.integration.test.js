@@ -12,7 +12,7 @@ import { admit, createRun } from '../dist/runtime/store.js';
 
 // Real workerd, Queue binding, D1 SQL, and the production Wrangler bundle.
 // No live Cloudflare account or GitHub network requests are used.
-test('production Worker bundle validates signed intake and D1 atomically admits runs in local workerd', { timeout: 60000 }, async () => {
+test('production Worker bundle validates signed intake and D1 atomically admits runs in local workerd', { timeout: 60000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'shrimp-workerd-test-'));
   let mf;
   try {
@@ -42,6 +42,8 @@ test('production Worker bundle validates signed intake and D1 atomically admits 
         if (url.pathname === '/repos/owner/repo') return Response.json({ id: 1, default_branch: 'main' });
         if (url.pathname === '/repos/owner/repo/commits/main') return Response.json({ sha: 'a'.repeat(40) });
         if (url.pathname.endsWith('/contents/factory.yaml')) return Response.json({ type: 'file', encoding: 'base64', content: Buffer.from(runtimeYaml).toString('base64'), size: Buffer.byteLength(runtimeYaml) });
+        if (url.pathname.endsWith('/pulls')) return Response.json([]);
+        if (url.pathname.includes('/git/')) return new Response(null, { status: 503 });
         if (url.pathname.endsWith('/comments')) {
           if (request.method === 'POST') {
             const comment = await request.json();
@@ -67,7 +69,7 @@ test('production Worker bundle validates signed intake and D1 atomically admits 
     // Bootstrap must be healthy before an App exists, while intake remains closed.
     mf = new Miniflare(convertV4MiniflareOptions({ ...runtimeOptions, bindings: { DEPLOYMENT_ID: id } }));
     let db = await mf.getD1Database('DB');
-    const sql = (await Promise.all(['0001_runtime.sql', '0002_execution.sql'].map(name => readFile(`src/runtime/migrations/${name}`, 'utf8')))).join('\n').replace(/--[^\n]*/g, '');
+    const sql = (await Promise.all(['0001_runtime.sql', '0002_execution.sql', '0003_progress.sql'].map(name => readFile(`src/runtime/migrations/${name}`, 'utf8')))).join('\n').replace(/--[^\n]*/g, '');
     await db.batch(sql.split(';').map(s => s.trim()).filter(Boolean).map(s => db.prepare(s)));
     const health = await (await mf.dispatchFetch('https://shrimp.test/health')).json();
     assert.equal(health.ok, true);
@@ -122,9 +124,41 @@ test('production Worker bundle validates signed intake and D1 atomically admits 
     assert.equal(workflowStatus.status, 'errored', JSON.stringify({ workflowStatus, githubCalls, runs: await db.prepare('SELECT run_id,status,error FROM runs').all() }));
     const unprovisioned = await db.prepare('SELECT status,error,pr_url,cleanup_pending FROM runs WHERE run_id = ?').bind(admittedId).first();
     assert.deepEqual(unprovisioned, { status: 'failed', error: 'execution_failed', pr_url: null, cleanup_pending: 0 });
-    assert.equal(comments.length, 1);
-    assert.equal(githubCalls.filter(call => call === 'POST /repos/owner/repo/issues/3/comments').length, 1);
+    assert.equal(comments.length, 5); // Pickup, plan, draft fallback, sandbox initialization, failure.
+    assert.equal(comments.filter(comment => comment.body.includes('Shrimp has picked up')).length, 1);
     assert.match(comments[0].body, /Shrimp has picked up this issue/);
+    assert.match(comments.at(-1).body, /Workflow failed/);
+    const reporting = await db.prepare('SELECT state_json FROM run_progress WHERE run_id = ?').bind(admittedId).first();
+    assert.equal(JSON.parse(reporting.state_json).activity, 'failed');
+    // Real D1 verifies the terminal-recovery selection and lease SQL, not just
+    // the in-memory reporter fixtures. No provider/network request is needed.
+    const { recoverProgress } = await import('../dist/runtime/progress-recovery.js');
+    const { GitHub } = await import('../dist/runtime/github.js');
+    const recoveredBodies = [];
+    t.mock.method(GitHub.prototype, 'upsertProgressComment', async (_number, _marker, body) => {
+      recoveredBodies.push(body); return 99;
+    });
+    const pending = JSON.parse(reporting.state_json);
+    pending.delivered = '';
+    await db.prepare('UPDATE run_progress SET state_json = ? WHERE run_id = ?').bind(JSON.stringify(pending), admittedId).run();
+    await recoverProgress({ DB: db });
+    assert.equal(recoveredBodies.length, 1);
+    assert.match(recoveredBodies[0], /Workflow failed/);
+    await recoverProgress({ DB: db });
+    assert.equal(recoveredBodies.length, 1); // Delivered terminal states are not selected again.
+    const terminalState = await db.prepare('SELECT state_json FROM run_progress WHERE run_id = ?').bind(admittedId).first();
+    const paused = { ...JSON.parse(terminalState.state_json), activity: 'validation', lastPostedAt: 0, lastAttemptAt: 0 };
+    delete paused.finishedAt;
+    await db.prepare("UPDATE runs SET status = 'running' WHERE run_id = ?").bind(admittedId).run();
+    await db.prepare('UPDATE run_progress SET state_json = ? WHERE run_id = ?').bind(JSON.stringify(paused), admittedId).run();
+    await recoverProgress({ DB: db });
+    assert.equal(recoveredBodies.length, 2);
+    assert.match(recoveredBodies[1], /Running tests and validation/);
+    assert.match(recoveredBodies[1], /Heartbeat/);
+    await recoverProgress({ DB: db });
+    assert.equal(recoveredBodies.length, 2); // Active heartbeat interval is respected.
+    await db.prepare("UPDATE runs SET status = 'failed' WHERE run_id = ?").bind(admittedId).run();
+    await db.prepare('UPDATE run_progress SET state_json = ? WHERE run_id = ?').bind(terminalState.state_json, admittedId).run();
     assert.equal(labelCalls.filter(call => call.method === 'POST').length, 2);
     assert.equal(labelCalls.filter(call => call.method === 'DELETE').length, 1);
     assert.equal(labelCalls.some(call => /shrimp%3A(?:done|review)/.test(call.path)), false);

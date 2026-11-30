@@ -12,7 +12,7 @@ const exec = promisify(execFile);
 const cleanGitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' };
 const authorEnv = { GIT_AUTHOR_NAME: 'Untrusted Agent', GIT_AUTHOR_EMAIL: 'agent@example.invalid', GIT_COMMITTER_NAME: 'Untrusted Agent', GIT_COMMITTER_EMAIL: 'agent@example.invalid' };
 
-test('real Git publication regenerates a trusted deterministic commit in an isolated publisher', async t => {
+for (const draft of ['none', 'known', 'fallback']) test(`real Git publication regenerates a trusted deterministic commit (${draft} draft parent)`, async t => {
   const temp = await mkdtemp(join(tmpdir(), 'shrimp-publication-'));
   t.after(() => rm(temp, { recursive: true, force: true }));
   const remote = join(temp, 'remote.git');
@@ -30,6 +30,11 @@ test('real Git publication regenerates a trusted deterministic commit in an isol
   const base = await git(source, 'rev-parse', 'HEAD');
   await git(source, 'push', remote, 'main');
   const branch = featureBranch(7, 'run1');
+  let parent = base;
+  if (draft !== 'none') {
+    parent = await git(remote, 'commit-tree', `${base}^{tree}`, '-p', base, '-m', 'Initialize factory draft');
+    await git(remote, 'update-ref', `refs/heads/${branch}`, parent);
+  }
   await git(source, 'checkout', '-b', branch);
   await writeFile(join(source, 'change.txt'), 'first implementation\n');
   await git(source, 'commit', '-am', 'UNTRUSTED: do not publish this message');
@@ -75,13 +80,13 @@ test('real Git publication regenerates a trusted deterministic commit in an isol
     return Response.json({ token: `fake-${permission}-token`, expires_at: new Date(Date.now() + 3600000).toISOString() });
   });
   const repo = { repository_id: 1, installation_id: 2, owner: 'owner', name: 'repo' };
-  const services = { sandbox, snapshot: { branch: 'main', sha: base } };
+  const services = { sandbox, snapshot: { branch: 'main', sha: base }, ...(draft === 'known' ? { publicationParent: parent } : {}) };
   await publishIssueBranch(env, 'run1', repo, branch, services);
   const published = await git(remote, 'rev-parse', `refs/heads/${branch}`);
   assert.notEqual(published, sourceCommit);
   assert.equal(await git(remote, 'show', '-s', '--format=%B', published), 'Implement #7 (run1)');
   assert.equal(await git(remote, 'show', '-s', '--format=%an <%ae>%n%cn <%ce>', published), 'Shrimp Factory <shrimp-factory[bot]@users.noreply.github.com>\nShrimp Factory <shrimp-factory[bot]@users.noreply.github.com>');
-  assert.equal(await git(remote, 'show', '-s', '--format=%P', published), base);
+  assert.equal(await git(remote, 'show', '-s', '--format=%P', published), parent);
   assert.equal(await git(remote, 'rev-parse', `${published}^{tree}`), sourceTree);
   assert.equal(await git(remote, 'show', '-s', '--format=%at%n%ct', published), `${createdAt / 1000}\n${createdAt / 1000}`);
 

@@ -1,6 +1,7 @@
 import { LABELS } from './config.js';
 import { dispatch, log, recover } from './dispatcher.js';
 import { delivery, enqueue, repository } from './store.js';
+import { recoverProgress } from './progress-recovery.js';
 import type { Env, QueueEvent } from './types.js';
 export { FactoryWorkflow } from './workflow.js';
 export { Sandbox } from '@cloudflare/sandbox';
@@ -90,6 +91,6 @@ const worker: ExportedHandler<Env, QueueEvent> = {
       }
     }
   },
-  async scheduled(_controller, env, ctx) { ctx.waitUntil(recover(env)); },
+  async scheduled(_controller, env, ctx) { ctx.waitUntil(Promise.all([recover(env), recoverProgress(env)])); },
 };
 export default worker;

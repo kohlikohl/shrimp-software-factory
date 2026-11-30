@@ -11,7 +11,8 @@ import { dispatch, recover, startRun } from '../../../dist/runtime/dispatcher.js
 import { appJwt, GitHub, GitHubError } from '../../../dist/runtime/github.js';
 
 const sql = await readFile(new URL('../migrations/0001_runtime.sql', import.meta.url), 'utf8')
-  + '\n' + await readFile(new URL('../migrations/0002_execution.sql', import.meta.url), 'utf8');
+  + '\n' + await readFile(new URL('../migrations/0002_execution.sql', import.meta.url), 'utf8')
+  + '\n' + await readFile(new URL('../migrations/0003_progress.sql', import.meta.url), 'utf8');
 const bundle = await build({
   entryPoints: [fileURLToPath(new URL('../worker.ts', import.meta.url))], bundle: true, write: false,
   format: 'esm', platform: 'browser', target: 'es2022', external: ['cloudflare:workers', 'node:*'],

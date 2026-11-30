@@ -3,6 +3,7 @@ import { parseConfig, type FactoryConfig } from './config.js';
 import { GitHub, type Issue } from './github.js';
 import { referencedPiFiles, resolvePiConfig } from './pi-config.js';
 import { run } from './store.js';
+import type { ProgressReporter } from './progress.js';
 import type { Env, Repository } from './types.js';
 import type { OpenAIAccessCredential } from './credentials.js';
 import type { ExecOptions, ExecResult } from '@cloudflare/sandbox';
@@ -53,6 +54,8 @@ export interface ExecutionServices {
   sandbox?: (env: Env, id: string) => Promise<RunSandbox>;
   credential?: (env: Env, validity: number) => Promise<OpenAIAccessCredential>;
   snapshot?: { branch: string; sha: string };
+  publicationParent?: string;
+  progress?: ProgressReporter;
 }
 export async function executeIssue(env: Env, id: string, repo: Repository, issue: Pick<Issue, 'title' | 'body'>, _config: FactoryConfig, services: ExecutionServices = {}): Promise<ExecutionResult> {
   const item = await run(env, id);
@@ -73,6 +76,7 @@ export async function executeIssue(env: Env, id: string, repo: Repository, issue
     const { getOpenAICredential } = await import('./credentials.js');
     return getOpenAICredential(bindings, validity);
   }))(env, 50 * 60_000);
+  await services.progress?.report('sandbox');
   const box = await (services.sandbox ?? sandboxFor)(env, id);
   const branch = featureBranch(item.issue_number, id);
   const url = `https://github.com/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}.git`;
@@ -92,6 +96,7 @@ export async function executeIssue(env: Env, id: string, repo: Repository, issue
   // the sandbox control server is reachable by the agent. Publication therefore
   // uses a separate sandbox that never executes repository or agent code.
   await checked(box, `chown -R shrimp:shrimp /opt/shrimp ${root} && chown -R root:root ${root}/.git && chmod -R go-w ${root}/.git && chown root:root ${root} && chmod 1777 ${root} && chmod 600 /opt/shrimp/agent/auth.json`);
+  await services.progress?.report('initialized');
   let logBuffer = '';
   const streamLog = (_stream: string, data: string) => {
     // Runner stdout is metadata-only JSONL; discard arbitrary extension logs,
@@ -102,7 +107,8 @@ export async function executeIssue(env: Env, id: string, repo: Repository, issue
     for (const line of lines) {
       try {
         const event = JSON.parse(line) as Record<string, unknown>;
-        if (['tool_execution_start', 'tool_execution_end', 'assistant_turn', 'agent_settled', 'execution_complete'].includes(String(event.type))) {
+        if (['tool_execution_start', 'tool_execution_end', 'assistant_turn', 'agent_settled', 'execution_complete', 'retry_start', 'retry_end'].includes(String(event.type))) {
+          services.progress?.piEvent(event);
           console.log(JSON.stringify({ service: 'shrimp-factory', event: 'pi_execution', runId: id, type: event.type,
             ...(typeof event.tool === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(event.tool) ? { tool: event.tool } : {}),
             ...(typeof event.turn === 'number' ? { turn: event.turn } : {}), ...(event.error === true ? { error: true } : {}) }));
@@ -152,8 +158,27 @@ export async function publishIssueBranch(env: Env, id: string, repo: Repository,
   await checked(box, `if ! ${hostGit} show-ref --verify --quiet ${shellQuote(imported)}; then ${hostGit} fetch --no-tags --no-recurse-submodules -- ${shellQuote(bundle)} ${shellQuote(`${ref}:${imported}`)}; fi`, { cwd: root, env: hostEnv });
   await checked(box, `${hostGit} merge-base --is-ancestor ${shellQuote(snapshot.sha)} ${shellQuote(imported)} && test "$(${hostGit} rev-parse ${shellQuote(`${imported}^{tree}`)})" != "$(${hostGit} rev-parse ${shellQuote(`${snapshot.sha}^{tree}`)})"`, { cwd: root, env: hostEnv });
   const date = new Date(item.created_at).toISOString();
+  // The factory-created empty draft commit is the publication parent, allowing a
+  // fast-forward push. Validate its tree/ancestry without trusting sandbox refs.
+  let parent = services.publicationParent ?? snapshot.sha;
+  if (!services.publicationParent) {
+    // Draft creation can fail AFTER the empty branch was created. Discover that
+    // placeholder rather than accidentally attempting a non-fast-forward push.
+    const remote = await checked(box, `${hostGit} ls-remote --heads -- ${shellQuote(url)} ${shellQuote(ref)}`, { cwd: root, env: gitAuth(await github.gitToken(false)) });
+    const remoteSha = remote.stdout.trim().split(/\s+/)[0];
+    if (remoteSha) {
+      if (!/^[a-f0-9]{40}$/.test(remoteSha)) throw new Error('Invalid remote branch');
+      await checked(box, `${hostGit} fetch --no-tags -- ${shellQuote(url)} ${shellQuote(remoteSha)}`, { cwd: root, env: gitAuth(await github.gitToken(false)) });
+      const candidate = await checked(box, `if test "$(${hostGit} rev-parse ${shellQuote(`${remoteSha}^{tree}`)})" = "$(${hostGit} rev-parse ${shellQuote(`${snapshot.sha}^{tree}`)})"; then printf '%s' ${shellQuote(remoteSha)}; else ${hostGit} rev-parse ${shellQuote(`${remoteSha}^`)}; fi`, { cwd: root, env: hostEnv });
+      parent = candidate.stdout.trim();
+    }
+  }
+  if (!/^[a-f0-9]{40}$/.test(parent)) throw new Error('Invalid publication parent');
+  if (parent !== snapshot.sha) {
+    await checked(box, `${hostGit} fetch --no-tags -- ${shellQuote(url)} ${shellQuote(parent)} && test "$(${hostGit} rev-parse ${shellQuote(`${parent}^{tree}`)})" = "$(${hostGit} rev-parse ${shellQuote(`${snapshot.sha}^{tree}`)})" && test "$(${hostGit} show -s --format=%P ${shellQuote(parent)})" = ${shellQuote(snapshot.sha)}`, { cwd: root, env: gitAuth(await github.gitToken(false)) });
+  }
   // Rebuild only the tree, never reuse an agent commit's message, parents or identity.
-  await checked(box, `commit=$(${hostGit} -c commit.gpgsign=false commit-tree --no-gpg-sign ${shellQuote(`${imported}^{tree}`)} -p ${shellQuote(snapshot.sha)} -m ${shellQuote(`Implement #${item.issue_number} (${id})`)}) && ${hostGit} update-ref ${shellQuote(ref)} "$commit"`, {
+  await checked(box, `commit=$(${hostGit} -c commit.gpgsign=false commit-tree --no-gpg-sign ${shellQuote(`${imported}^{tree}`)} -p ${shellQuote(parent)} -m ${shellQuote(`Implement #${item.issue_number} (${id})`)}) && ${hostGit} update-ref ${shellQuote(ref)} "$commit"`, {
     cwd: root, env: { ...hostEnv, GIT_AUTHOR_NAME: 'Shrimp Factory', GIT_AUTHOR_EMAIL: 'shrimp-factory[bot]@users.noreply.github.com', GIT_COMMITTER_NAME: 'Shrimp Factory', GIT_COMMITTER_EMAIL: 'shrimp-factory[bot]@users.noreply.github.com', GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
   });
   // The WRITE token exists ONLY in this fresh publisher; never in execution.

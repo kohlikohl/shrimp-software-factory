@@ -17,59 +17,180 @@ const bundled = await build({
 });
 const { FactoryWorkflow, cleanupRun } = await import(`data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`);
 
-for (const failExecution of [false, true]) test(`workflow ${failExecution ? 'classifies execution failure and cleans up' : 'freezes inputs and persists PR before completion'}`, async t => {
-  const item = { run_id: 'run1', repository_id: 1, issue_number: 7, delivery_id: 'delivery', status: 'running', config_json: DEFAULT_FACTORY_YAML, cleanup_pending: 0 };
+for (const scenario of ['success', 'execution failure', 'early draft unavailable', 'publication retry']) test(`workflow lifecycle: ${scenario}`, async t => {
+  const failExecution = scenario === 'execution failure';
+  const noEarlyDraft = scenario === 'early draft unavailable';
+  const retryPublication = scenario === 'publication retry';
+  const item = { run_id: 'run1', repository_id: 1, issue_number: 7, delivery_id: 'delivery', status: 'running', created_at: Date.now(), config_json: DEFAULT_FACTORY_YAML, cleanup_pending: 0 };
   const repo = { repository_id: 1, installation_id: 2, owner: 'owner', name: 'repo' };
   const sqls = [];
+  let progressRow = null;
   const env = { DB: { prepare(sql) { let args = []; return { bind(...values) { args = values; return this; },
-    async first() { return sql.includes('FROM repositories') ? repo : item; },
+    async first() { return sql.includes('FROM run_progress') ? progressRow : sql.includes('FROM repositories') ? repo : item; },
     async run() {
       sqls.push(sql);
-      if (sql.includes('SET pr_url')) Object.assign(item, { pr_url: args[0], branch: args[1], base: args[2], outcome: 'pr_created' });
+      if (sql.includes('INSERT INTO run_progress')) progressRow = { lock_owner: null, lock_until: 0, ...progressRow, state_json: args[1] };
+      if (sql.includes('SET lock_owner = ?')) {
+        assert.ok(progressRow?.state_json);
+        if (progressRow.lock_until > args[3]) return { meta: { changes: 0 } };
+        Object.assign(progressRow, { lock_owner: args[0], lock_until: args[1] });
+      }
+      if (sql.includes('SET lock_owner = NULL')) {
+        assert.equal(progressRow.lock_owner, args[1]);
+        Object.assign(progressRow, { lock_owner: null, lock_until: 0 });
+      }
+      if (sql.includes('SET state_json = json_set')) {
+        const state = JSON.parse(progressRow.state_json);
+        const attempt = sql.includes("'$.lastAttemptAt'");
+        const offset = attempt ? 0 : 1;
+        if (state.sequence !== args[2 + offset] || state.target !== args[3 + offset]) return { meta: { changes: 0 } };
+        if (attempt) state.lastAttemptAt = args[0];
+        else Object.assign(state, { delivered: args[0], lastPostedAt: args[1] });
+        progressRow.state_json = JSON.stringify(state);
+      }
+      if (sql.includes('SET pr_url')) Object.assign(item, { pr_url: args[0], branch: args[1], base: args[2], ...(sql.includes("outcome = 'pr_created'") ? { outcome: 'pr_created' } : {}) });
+      if (sql.includes("outcome = 'executed'")) Object.assign(item, { branch: args[0], base: args[1], outcome: 'executed' });
       if (sql.includes('SET status = ?')) { if (args[0] === 'completed') assert.ok(item.pr_url); item.status = args[0]; item.error = args[3]; item.cleanup_pending = args[4]; }
       if (sql.includes('SET cleanup_pending = 0')) item.cleanup_pending = 0;
       return { meta: { changes: 1 } };
     } }; } } };
-  let executed = 0, published = 0, destroyed = 0;
-  globalThis.__lifecycle = { async execute(_env, id, actualRepo, issue, config) {
+  const branch = 'shrimp/issue-7-run1', baseSha = 'a'.repeat(40), draftSha = 'b'.repeat(40), treeSha = 'c'.repeat(40);
+  let executed = 0, published = 0, destroyed = 0, headSha, pr;
+  const requests = [], comments = [];
+  const progressComments = () => comments.filter(comment => comment.body.includes('shrimp-factory:progress:'));
+  globalThis.__lifecycle = { async execute(_env, id, actualRepo, issue, config, options) {
     executed++; assert.equal(id, 'run1'); assert.equal(actualRepo.repository_id, 1); assert.equal(issue.title, 'Fix this'); assert.equal(config.version, 1);
+    assert.deepEqual(options.snapshot, { branch: 'main', sha: baseSha });
+    assert.ok(progressComments().some(comment => comment.target === 7 && comment.body.includes('Inspect repository guidance')));
+    assert.equal(published, 0);
+    if (noEarlyDraft) {
+      assert.equal(pr, undefined);
+      assert.ok(progressComments().some(comment => comment.target === 7 && comment.body.includes('Draft pull request unavailable; continuing progress reporting on the originating issue')));
+    }
+    else {
+      assert.equal(pr.draft, true); assert.equal(item.pr_url, pr.html_url);
+      assert.ok(progressComments().some(comment => comment.target === 1 && comment.body.includes('Inspect repository guidance')));
+    }
     if (failExecution) throw new Error('secret-token-must-not-persist');
-    return { branch: 'shrimp/issue-7-run1', base: 'main', summary: '</pre><script>untrusted</script>' };
-  }, async publish(_env, id, actualRepo, branch) { assert.equal(id, 'run1'); assert.equal(actualRepo.repository_id, 1); assert.equal(branch, 'shrimp/issue-7-run1'); published++; },
+    return { branch, base: 'main', summary: '</pre><script>untrusted</script>\u0000' };
+  }, async publish(_env, id, actualRepo, actualBranch, options) {
+    assert.equal(id, 'run1'); assert.equal(actualRepo.repository_id, 1); assert.equal(actualBranch, branch);
+    assert.equal(executed, 1);
+    assert.deepEqual(options, { snapshot: { branch: 'main', sha: baseSha }, publicationParent: noEarlyDraft ? undefined : draftSha });
+    if (pr) assert.equal(pr.draft, true);
+    published++;
+    if (retryPublication && published === 1) throw new Error('transient publication failure');
+    headSha = 'd'.repeat(40);
+  },
   async destroy(_env, id) { assert.equal(id, 'run1'); destroyed++; } };
   t.after(() => delete globalThis.__lifecycle);
   // Mock the bundled GitHub at the HTTP boundary; use a valid JWT signer only for token exchange.
   const { generateKeyPairSync } = await import('node:crypto');
   env.GITHUB_APP_ID = '123'; env.GITHUB_PRIVATE_KEY = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
-  const requests = [];
   t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
     requests.push({ url, init });
+    const body = init.body ? JSON.parse(init.body) : undefined;
     if (url.endsWith('/access_tokens')) return Response.json({ token: 'token', expires_at: new Date(Date.now() + 3600000).toISOString() });
-    if (url.includes('/commits/')) return Response.json({ sha: 'a'.repeat(40) });
+    if (url.includes('/git/ref/heads/')) {
+      assert.ok(url.endsWith(encodeURIComponent(branch)));
+      return headSha ? Response.json({ object: { sha: headSha } }) : Response.json({}, { status: 404 });
+    }
+    if (url.endsWith(`/git/commits/${baseSha}`)) return Response.json({ tree: { sha: treeSha } });
+    if (url.endsWith('/git/commits')) {
+      assert.equal(executed, 0);
+      assert.ok(progressComments().some(comment => comment.target === 7 && comment.body.includes('Inspect repository guidance')));
+      assert.equal(init.method, 'POST'); assert.equal(body.tree, treeSha); assert.deepEqual(body.parents, [baseSha]);
+      return noEarlyDraft ? Response.json({}, { status: 503 }) : Response.json({ sha: draftSha });
+    }
+    if (url.endsWith('/git/refs')) {
+      assert.equal(init.method, 'POST'); assert.deepEqual(body, { ref: `refs/heads/${branch}`, sha: draftSha });
+      headSha = body.sha; return Response.json({});
+    }
+    if (url.includes('/commits/')) return Response.json({ sha: baseSha });
     if (url.includes('/contents/')) { assert.match(url, /ref=a{40}$/); return Response.json({ type: 'file', encoding: 'base64', content: btoa(DEFAULT_FACTORY_YAML), size: 200 }); }
     if (url.endsWith('/repos/owner/repo')) return Response.json({ id: 1, default_branch: 'main' });
     if (/\/issues\/7$/.test(url)) return Response.json({ state: 'open', labels: [{ name: 'shrimp:ready' }], title: 'Fix this', body: 'Implement it' });
-    if (url.includes('/pulls?')) return Response.json([]);
-    if (url.endsWith('/pulls')) return Response.json({ html_url: 'https://github.com/owner/repo/pull/1', head: { ref: 'shrimp/issue-7-run1' }, base: { ref: 'main' } });
-    if (url.includes('/comments') && init.method === 'GET') return Response.json([]);
-    return Response.json({});
+    if (url.includes('/pulls?')) return Response.json(pr ? [pr] : []);
+    if (url.endsWith('/pulls')) {
+      assert.equal(init.method, 'POST'); assert.equal(body.draft, true); assert.equal(pr, undefined);
+      assert.equal(executed, noEarlyDraft ? 1 : 0);
+      pr = { number: 1, node_id: 'PR_node_1', draft: body.draft, html_url: 'https://github.com/owner/repo/pull/1', head: { ref: branch }, base: { ref: 'main' }, body: body.body };
+      return Response.json(pr);
+    }
+    if (url.endsWith('/pulls/1')) {
+      assert.ok(pr);
+      if (init.method === 'PATCH') {
+        assert.equal(executed, 1); assert.ok(published > 0); assert.equal(pr.draft, true);
+        Object.assign(pr, body);
+      } else assert.equal(init.method, 'GET');
+      return Response.json(pr);
+    }
+    if (url.endsWith('/graphql')) {
+      assert.equal(executed, 1); assert.ok(published > 0); assert.equal(item.outcome, 'pr_created');
+      assert.match(body.query, /markPullRequestReadyForReview/); assert.deepEqual(body.variables, { id: pr.node_id });
+      pr.draft = false;
+      return Response.json({ data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } } });
+    }
+    if (/\/issues\/\d+\/comments/.test(url)) {
+      const target = Number(url.match(/\/issues\/(\d+)\/comments/)[1]);
+      if (init.method === 'GET') return Response.json(comments.filter(comment => comment.target === target));
+      assert.equal(init.method, 'POST');
+      if (body.body.includes('shrimp-factory:progress:')) {
+        assert.ok(progressRow.lock_owner);
+        assert.ok(progressRow.lock_until > Date.now());
+        assert.equal(JSON.parse(progressRow.state_json).target, target);
+      }
+      const comment = { id: comments.length + 1, target, body: body.body, user: { type: 'Bot' } };
+      comments.push(comment); return Response.json(comment);
+    }
+    if (url.includes('/labels')) return Response.json({});
+    assert.fail(`Unexpected GitHub request: ${init.method} ${url}`);
   });
   const options = new Map();
-  const execution = new FactoryWorkflow({}, env).run({ payload: { runId: 'run1' } }, { async do(name, settings, action) { options.set(name, settings); return action(); } });
+  const execution = new FactoryWorkflow({}, env).run({ payload: { runId: 'run1' } }, { async do(name, settings, action) {
+    options.set(name, settings);
+    for (let attempt = 0; ; attempt++) {
+      try { return await action(); }
+      catch (error) { if (attempt >= settings.retries.limit) throw error; }
+    }
+  } });
   if (failExecution) await assert.rejects(execution, /workflow_step_failed/);
   else await execution;
   assert.equal(executed, 1); assert.equal(destroyed, 1); assert.equal(item.status, failExecution ? 'failed' : 'completed'); assert.equal(item.cleanup_pending, 0);
   assert.equal(options.get('execute-issue').retries.limit, 0); assert.equal(options.get('execute-issue').timeout, '45 minutes');
-  assert.equal(published, failExecution ? 0 : 1);
+  assert.equal(published, failExecution ? 0 : retryPublication ? 2 : 1);
+  assert.equal(requests.filter(r => r.url.endsWith('/pulls') && r.init.method === 'POST').length, 1);
+  const progress = JSON.parse(progressRow.state_json);
+  assert.equal(progress.activity, failExecution ? 'failed' : 'completed');
+  assert.equal(progress.target, 1);
+  assert.equal(progress.attempts['early-draft'], 1);
+  assert.equal(progress.completed.includes('draft_unavailable'), noEarlyDraft);
+  assert.equal(progressRow.lock_owner, null);
+  assert.equal(progressRow.lock_until, 0);
+  assert.ok(sqls.some(sql => sql.includes('SET lock_owner = ?')));
+  assert.equal(sqls.filter(sql => sql.includes('SET lock_owner = ?')).length,
+    sqls.filter(sql => sql.includes('SET lock_owner = NULL')).length);
   if (!failExecution) assert.equal(options.get('push-feature-branch').retries.limit, 3);
   if (failExecution) {
     assert.equal(item.error, 'execution_failed');
     assert.ok(!JSON.stringify(item).includes('secret-token'));
-    assert.ok(!requests.some(r => r.url.includes('/pulls')));
+    assert.equal(pr.draft, true);
+    assert.ok(!requests.some(r => r.url.endsWith('/graphql') || r.init.method === 'PATCH'));
+    assert.ok(progressComments().some(comment => comment.target === 1 && comment.body.includes('Workflow failed; human attention required')));
+    assert.ok(!JSON.stringify({ item, progressRow, comments }).includes('secret-token'));
     return;
   }
-  const body = JSON.parse(requests.find(r => r.url.endsWith('/pulls')).init.body).body;
-  assert.match(body, /Closes #7/); assert.ok(!body.includes('<script>')); assert.match(body, /Validation/);
+  assert.equal(pr.draft, false);
+  assert.equal(requests.filter(r => r.url.endsWith('/graphql')).length, 1);
+  const body = JSON.parse(requests.find(r => r.url.endsWith('/pulls/1') && r.init.method === 'PATCH').init.body).body;
+  assert.equal(pr.body, body);
+  assert.match(body, /Closes #7/); assert.ok(!body.includes('<script>')); assert.ok(!body.includes('\u0000'));
+  assert.match(body, /&lt;\/pre&gt;&lt;script&gt;untrusted&lt;\/script&gt;/); assert.match(body, /Validation/);
+  if (noEarlyDraft) assert.ok(progressComments().some(comment => comment.target === 7 && comment.body.includes('Publishing implementation branch')));
+  if (retryPublication) {
+    assert.equal(progress.attempts.publication, 2);
+    assert.ok(progressComments().some(comment => comment.target === 1 && comment.body.includes('Retrying an execution or workflow operation')));
+  }
   assert.ok(requests.some(r => r.init.body?.includes('shrimp:review')));
   assert.ok(sqls.findIndex(sql => sql.includes('SET pr_url')) < sqls.findIndex(sql => sql.includes('SET status = ?')));
 });

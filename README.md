@@ -34,6 +34,10 @@ execution:
   maxConcurrentRuns: 1
   maxRetries: 3
 
+progress:
+  enabled: true
+  intervalSeconds: 180
+
 workflow:
   preset: issue-to-pr
 
@@ -41,7 +45,7 @@ approval:
   merge: manual
 ```
 
-The versioned parser rejects malformed YAML and unsupported configuration; the editor-facing schema is `schemas/factory.v1.schema.json`. Concurrency is bounded to 1–10 and retries to 0–10. Retry limits apply to deterministic durable Workflow steps (such as publication, notifications, and cleanup), not new run records. Agent execution is attempted once and is not automatically retried, to avoid repeating untrusted side effects. Future configuration features require an explicit schema extension/version rather than silently accepting unknown keys. Configuration is repository-specific, contains no credentials, and cannot change enforced lifecycle labels or provider security policies. `issue-to-pr` is the execution preset. Pi defaults are version-controlled under [`pi/`](pi/README.md) and included in the npm distribution.
+The versioned parser rejects malformed YAML and unsupported configuration; the editor-facing schema is `schemas/factory.v1.schema.json`. Concurrency is bounded to 1–10 and retries to 0–10. Optional `progress` settings default to `enabled: true` and `intervalSeconds: 180`, including when either field is omitted. Set `progress.enabled: false` to disable all factory progress comments (the draft-PR lifecycle and ordinary issue notifications remain enabled). The interval must be an integer from 30 to 3600 seconds (inclusive), even when updates are disabled. Retry limits apply to deterministic durable Workflow steps (such as publication, notifications, and cleanup), not new run records. Agent execution is attempted once and is not automatically retried, to avoid repeating untrusted side effects. Future configuration features require an explicit schema extension/version rather than silently accepting unknown keys. Configuration is repository-specific, contains no credentials, and cannot change enforced lifecycle labels or provider security policies. `issue-to-pr` is the execution preset. Pi defaults are version-controlled under [`pi/`](pi/README.md) and included in the npm distribution.
 
 ## Pi runtime configuration
 
@@ -64,8 +68,9 @@ Select a model available to your ChatGPT authorization. `pi.packages` accepts na
 1. Commit and push `factory.yaml` to the default branch.
 2. Open a GitHub issue and add `shrimp:ready` (or your configured trigger label).
 3. Look for a comment confirming that Shrimp picked up the issue, including the run ID.
-4. Pi implements the issue on a dedicated feature branch and reports proportionate validation. Publication commits and pushes deterministically, creates a PR containing `Closes #<number>`, comments its URL on the issue, and applies `shrimp:review`.
-5. D1 records the branch, PR URL and outcome; the in-progress label and Sandboxes are cleaned up. Review and merge the PR manually.
+4. The factory attempts an early draft PR containing `Closes #<number>` using an empty placeholder commit. It posts an initial implementation plan on the PR; if GitHub cannot create the draft yet, progress appears on the originating issue until the PR is available.
+5. Pi implements the issue on a dedicated feature branch and reports proportionate validation. The factory independently consumes sanitized Pi session events and workflow state to post milestones, delegation/review activity, validation-tool results, blockers, retries, and elapsed execution time. A timer runs even during silent tool calls. Periodic updates default to every three minutes; without a new milestone, the previous progress comment is edited with a heartbeat instead of creating another comment. Tool success is not proof of test coverage or review approval.
+6. Publication commits and pushes deterministically, updates the PR summary, applies `shrimp:review`, and marks the draft ready only after successful execution and publication. D1 retains progress markers across retries; cron retries undelivered terminal updates and supplies overdue heartbeats during durable retry backoff (with one-minute cron granularity). Reporting failures do not fail implementation. Failed runs leave drafts unready. The in-progress label and Sandboxes are cleaned up. Review and merge the PR manually.
 
 Initialization creates missing labels: `shrimp:ready`, `shrimp:in-progress`, `shrimp:review`, `shrimp:blocked`, `shrimp:failed`, and `shrimp:done`. No dashboard is needed. Merely opening an unlabeled issue does not start a run. Closing an issue or removing its trigger label prevents pending work from starting; active cancellation is not implemented.
 
@@ -86,7 +91,7 @@ All runtime infrastructure runs in your own Cloudflare account, with no dedicate
 
 - **Intake:** validates HMAC over the original request body, checks repository/installation registration, filters supported issue actions, and awaits durable queue delivery before acknowledgment.
 - **Dispatcher:** fetches the current GitHub issue and default-branch configuration, deduplicates deliveries, reserves concurrency atomically in D1, and starts deterministic workflow instances. Pending work and interrupted starts are recovered by scheduled reconciliation.
-- **Workflow:** freezes issue/configuration and the default-branch commit, executes Pi once (40-minute execution budget), and retries deterministic publication/notification steps. A fresh publisher Sandbox receives a bounded Git bundle, never runs repository code, and alone receives a short-lived GitHub write token. PR creation searches by deterministic head branch, including closed PRs. Terminal failures are recorded and surfaced with `shrimp:failed`; scheduled recovery retries cleanup.
+- **Workflow:** freezes issue/configuration and the default-branch commit, executes Pi once (40-minute execution budget), and retries deterministic publication/notification steps. A fresh publisher Sandbox receives a bounded Git bundle, never runs repository code, and alone receives a short-lived GitHub write token. PR creation searches by deterministic head branch, including closed PRs. Terminal failures are recorded and surfaced with `shrimp:failed`; scheduled recovery retries cleanup, undelivered terminal progress comments, and overdue heartbeats for active workflows. Progress uses only factory-owned labels derived from Pi metadata, never raw model reasoning, tool arguments/output, or exception bodies.
 - **Pi:** full coding-agent SDK 1.5.2, Node 24.22.3 and Git in a pinned Sandbox image. Native `@tintinweb/pi-subagents@0.22.1:src` and `context-mode:pi` extensions are enabled. Architect, frontend/backend engineer, reviewer and QA definitions inherit the default model; delegation defaults to three concurrent children and one level. Streaming metadata-only execution logs contain the existing run ID, not tool contents or credentials.
 - **Persistence:** SQL migrations are version-controlled under `src/runtime/migrations`. Repository registration is performed using authenticated Cloudflare deployment tooling, not a public registration endpoint.
 
@@ -119,7 +124,7 @@ Local profile: `$XDG_CONFIG_HOME/shrimp` or `~/.config/shrimp`; override with `S
 - **Provisioning interrupted:** rerun `shrimp init` with the same profile and Cloudflare account. Do not delete the profile to retry. Resource creation/deployment may incur Cloudflare charges.
 - **No issue comment:** verify the config is pushed to the default branch, the issue is open and labeled, the App has issues-write permission, and GitHub App settings → Advanced → Recent Deliveries shows successful delivery. Check Cloudflare Worker logs, Queues, Workflows, and D1 run records for matching IDs. Do not paste secret-bearing diagnostic output into issues.
 - **Pending run:** the repository may be at its concurrency limit. Scheduled reconciliation retries pending work; closing the issue or removing the trigger label prevents admission.
-- **Failed workflow:** inspect the persisted run status/outcome and Cloudflare workflow logs by run ID. Restore configuration/permissions before opening a new issue; terminal issues cannot currently be rerun. No-change executions fail rather than opening empty PRs. Large publication bundles (>32 MiB) fail closed.
+- **Failed workflow:** inspect the persisted run status/outcome and Cloudflare workflow logs by run ID. Restore configuration/permissions before opening a new issue; terminal issues cannot currently be rerun. No-change executions fail and do not mark an existing draft ready for review. Large publication bundles (>32 MiB) fail closed.
 - **Credential broker:** once refresh ownership transfers, local commands must not rotate the same refresh token. Ambiguous/failed refresh exchanges stop the broker rather than replay a possibly rotated token; coordinated operator recovery is required. Local logout does not revoke the deployed authorization. Revoke it with OpenAI to stop remote use.
 - **Short token lifetime:** the broker requires at least 50 minutes of remaining validity before starting a 40-minute agent execution. It refreshes before the run, not inside the agent. Shorter-lived authorizations fail closed.
 
@@ -141,7 +146,7 @@ npm pack --dry-run
 
 1. Use a disposable repository and Cloudflare account/profile. Run `shrimp init`, finish provider sign-ins, and verify the summary URL and App endpoint match.
 2. Confirm Cloudflare contains one Worker, queue, D1 database, Workflow binding, recovery schedule, and only required runtime secrets. Verify the OpenAI OAuth seed is stored only as a Worker secret/private broker state and no Cloudflare deployment token was uploaded.
-3. Commit/push `factory.yaml`; add `shrimp:ready` to an open issue. Observe Pi execution logs, the PR linking the issue, `shrimp:review`, label/Sandbox cleanup, and D1 `pr_url`/outcome. Confirm the PR summary names the validation performed.
+3. Commit/push `factory.yaml`; add `shrimp:ready` to an open issue. Observe the early draft PR linking the issue (or issue progress fallback), its initial plan, live milestones and three-minute heartbeats, the ready-for-review transition, `shrimp:review`, label/Sandbox cleanup, and D1 `pr_url`/outcome. Confirm the PR summary names the validation performed.
 4. Redeliver the same GitHub delivery. Confirm it does not create another run/comment. Send an unsigned request to the webhook and confirm rejection.
 5. With concurrency one, trigger two issues; verify one stays pending until capacity is available. Remove its label or close it before admission and verify it does not start.
 6. Interrupt initialization and rerun with the same profile. Then initialize a second repository; confirm both registrations share infrastructure and App endpoint.

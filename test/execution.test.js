@@ -183,7 +183,9 @@ test('real sandbox boundary shares bounded IDs across execution, publication and
   const result = await boundary.executeIssue(f.env, run, f.repo, { title: 'Fix it' }, f.config, f.services);
   await boundary.publishIssueBranch(f.env, run, f.repo, result.branch, f.services);
   await boundary.destroyRunSandbox(f.env, run);
-  assert.deepEqual(ids, [execution, execution, publication, execution, publication]);
+  assert.deepEqual(ids.slice(0, 3), [execution, execution, publication]);
+  // Hashes for independent cleanup sandboxes may resolve in either order.
+  assert.deepEqual(ids.slice(3).sort(), [execution, publication].sort());
   assert.deepEqual(destroyed.sort(), [execution, publication].sort());
   assert.equal(result.branch, `shrimp/issue-7-${run}`);
 

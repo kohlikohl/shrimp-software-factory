@@ -13,6 +13,10 @@ execution:
   maxConcurrentRuns: 1
   maxRetries: 3
 
+progress:
+  enabled: true
+  intervalSeconds: 180
+
 workflow:
   preset: issue-to-pr
 
@@ -27,6 +31,7 @@ export interface FactoryConfig {
   version: 1;
   triggers: { issues: { enabled: boolean; label: string } };
   execution: { maxConcurrentRuns: number; maxRetries: number };
+  progress: { enabled: boolean; intervalSeconds: number };
   workflow: { preset: 'issue-to-pr' };
   approval: { merge: 'manual' };
   pi?: PiConfig;
@@ -50,7 +55,7 @@ export function parseConfig(source: string): FactoryConfig {
     if (document.errors.length || document.warnings.length) throw new Error('Invalid YAML');
     value = document.toJS({ maxAliasCount: 20 });
   } catch { throw new ConfigError('Invalid factory.yaml'); }
-  const root = object(value, ['version', 'triggers', 'execution', 'workflow', 'approval', 'pi'], 'config');
+  const root = object(value, ['version', 'triggers', 'execution', 'progress', 'workflow', 'approval', 'pi'], 'config');
   if (root.version !== 1) throw new ConfigError('Unsupported factory.yaml version');
   const triggers = object(root.triggers, ['issues'], 'triggers');
   const issues = object(triggers.issues, ['enabled', 'label'], 'triggers.issues');
@@ -58,6 +63,9 @@ export function parseConfig(source: string): FactoryConfig {
   if (typeof issues.label !== 'string' || !issues.label.trim() || issues.label.length > 50 || /[\r\n\x00]/.test(issues.label)) throw new ConfigError('Invalid trigger label');
   if (Object.values(LABELS).includes(issues.label.toLowerCase() as typeof LABELS[keyof typeof LABELS])) throw new ConfigError('Trigger label must not be a lifecycle label');
   const execution = object(root.execution, ['maxConcurrentRuns', 'maxRetries'], 'execution');
+  const progress = 'progress' in root ? object(root.progress, ['enabled', 'intervalSeconds'], 'progress') : {};
+  const progressEnabled = 'enabled' in progress ? progress.enabled : true;
+  if (typeof progressEnabled !== 'boolean') throw new ConfigError('progress.enabled must be boolean');
   const workflow = object(root.workflow, ['preset'], 'workflow');
   const approval = object(root.approval, ['merge'], 'approval');
   if (workflow.preset !== 'issue-to-pr') throw new ConfigError('Unsupported workflow preset');
@@ -68,6 +76,10 @@ export function parseConfig(source: string): FactoryConfig {
     execution: {
       maxConcurrentRuns: integer(execution.maxConcurrentRuns, 1, 10, 'maxConcurrentRuns'),
       maxRetries: integer(execution.maxRetries, 0, 10, 'maxRetries'),
+    },
+    progress: {
+      enabled: progressEnabled,
+      intervalSeconds: 'intervalSeconds' in progress ? integer(progress.intervalSeconds, 30, 3600, 'progress.intervalSeconds') : 180,
     },
     workflow: { preset: 'issue-to-pr' }, approval: { merge: 'manual' },
     ...('pi' in root ? { pi: parsePiConfig(root.pi) } : {}),

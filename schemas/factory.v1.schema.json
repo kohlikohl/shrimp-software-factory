@@ -31,6 +31,14 @@
         "maxRetries": { "type": "integer", "minimum": 0, "maximum": 10 }
       }
     },
+    "progress": {
+      "type": "object", "additionalProperties": false,
+      "default": { "enabled": true, "intervalSeconds": 180 },
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "intervalSeconds": { "type": "integer", "minimum": 30, "maximum": 3600, "default": 180 }
+      }
+    },
     "workflow": {
       "type": "object", "additionalProperties": false, "required": ["preset"],
       "properties": { "preset": { "const": "issue-to-pr" } }
