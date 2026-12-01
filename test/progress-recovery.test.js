@@ -92,7 +92,7 @@ for (const status of ['completed', 'failed']) {
     await recoverProgress(f.env);
     assert.equal(posts.length, 1);
     assert.equal(posts[0][0], 99);
-    assert.equal(posts[0][1], '<!-- shrimp-factory:progress:pending:3 -->');
+    assert.equal(posts[0][1], '<!-- shrimp-factory:progress:pending -->');
     assert.match(posts[0][2], status === 'completed' ? /— Completed/ : /— Blocked/);
     assert.doesNotMatch(posts[0][2], /Next periodic update/);
     assert.equal(f.state('pending').delivered, '99:3');
@@ -114,7 +114,7 @@ for (const status of ['starting', 'running']) {
     await recoverProgress(f.env);
     assert.equal(posts.length, 1);
     assert.equal(posts[0][0], 99);
-    assert.equal(posts[0][1], '<!-- shrimp-factory:progress:active:3 -->');
+    assert.equal(posts[0][1], '<!-- shrimp-factory:progress:active -->');
     assert.ok(posts[0][2].includes(`Current activity: ${ACTIVITIES.validation}.`));
     assert.match(posts[0][2], /Heartbeat: still working; no new milestone/);
     assert.match(posts[0][2], /Elapsed: 16m 39s/);
@@ -192,7 +192,7 @@ test('GitHub errors stay private, release leases, and leave terminal delivery re
   const posts = [];
   t.mock.method(GitHub.prototype, 'upsertProgressComment', async (target, marker, body) => {
     posts.push({ target, marker, body });
-    if (fail && marker.includes(':outage:')) throw new Error('SECRET_GITHUB_RESPONSE');
+    if (fail && marker.includes(':outage -->')) throw new Error('SECRET_GITHUB_RESPONSE');
     return 1;
   });
   await assert.doesNotReject(recoverProgress(f.env));

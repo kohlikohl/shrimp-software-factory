@@ -85,7 +85,7 @@ test('factory progress starts with a safe plan and a bounded checklist', async t
   assert.equal(f.posts.length, 1);
   const { target, marker, body } = f.posts[0];
   assert.equal(target, 42);
-  assert.equal(marker, `<!-- shrimp-factory:progress:${RUN_ID}:1 -->`);
+  assert.equal(marker, `<!-- shrimp-factory:progress:${RUN_ID} -->`);
   assert.match(body, /## Shrimp Software Factory — In progress/);
   assert.ok(body.includes(`Current activity: ${ACTIVITIES.plan}.`));
   assert.match(body, /Elapsed: 0m 0s/);
@@ -126,7 +126,7 @@ test('Pi events report only factory categories, never raw arguments, output, or 
   assert.doesNotMatch([...f.rows.values()].join(''), /SECRET_/);
 });
 
-test('repeated activities and Pi events do not create more milestones', async t => {
+test('consecutive identical activities deduplicate while changed activities update one comment', async t => {
   clock(t);
   const f = fixture();
   const reporter = f.reporter();
@@ -136,12 +136,13 @@ test('repeated activities and Pi events do not create more milestones', async t 
   assert.equal(f.posts.length, 1);
   await reporter.report('milestone');
   await reporter.report('implementation');
-  assert.equal(f.posts.length, 2);
+  assert.equal(f.posts.length, 3);
   assert.equal(f.state().activity, 'implementation');
-  assert.equal(f.state().sequence, 2);
+  assert.equal(f.state().sequence, 3);
+  assert.equal(f.comments.size, 1);
 });
 
-test('validation after editing restores current activity without another milestone', async t => {
+test('validation after editing immediately updates current activity in the same comment', async t => {
   clock(t);
   const f = fixture();
   const reporter = f.reporter();
@@ -154,8 +155,10 @@ test('validation after editing restores current activity without another milesto
     await flush();
   }
   assert.equal(f.state().activity, 'validation');
-  assert.equal(f.state().sequence, 2);
-  assert.equal(f.posts.length, 2);
+  assert.equal(f.state().sequence, 3);
+  assert.equal(f.posts.length, 3);
+  assert.equal(f.comments.size, 1);
+  assert.ok(f.posts.at(-1).body.includes(`Current activity: ${ACTIVITIES.validation}.`));
   t.mock.timers.tick(INTERVAL);
   await reporter.heartbeat();
   assert.ok(f.posts.at(-1).body.includes(`Current activity: ${ACTIVITIES.validation}.`));
@@ -318,10 +321,12 @@ test('durable state survives a new reporter and reports retried workflow operati
   assert.match(f.posts.at(-1).body, /Elapsed: 0m 30s/);
   assert.equal(await resumed.during('agent', 'implementation', async () => 'retry result'), 'retry result');
   assert.equal(f.state().attempts.agent, 2);
-  assert.equal(f.state().sequence, 2);
-  assert.ok(f.posts.at(-1).body.includes(`Current activity: ${ACTIVITIES.retry}.`));
+  assert.equal(f.state().sequence, 3);
+  assert.ok(f.posts.at(-2).body.includes(`Current activity: ${ACTIVITIES.retry}.`));
+  assert.ok(f.posts.at(-1).body.includes(`Current activity: ${ACTIVITIES.implementation}.`));
   assert.equal(f.state().activity, 'implementation');
-  assert.notEqual(f.posts.at(-1).marker, marker);
+  assert.equal(f.posts.at(-1).marker, marker);
+  assert.equal(f.comments.size, 1);
 });
 
 for (const failure of ['read', 'write', 'github']) {
@@ -359,6 +364,29 @@ test('progress migrates from the issue to the PR and persists the target', async
   assert.doesNotMatch(f.posts.at(-1).body, /Next periodic update/);
   assert.equal(f.state().target, 99);
 });
+
+for (const terminal of ['failed', 'completed']) {
+  test(`milestones, heartbeats, ${terminal}, and replay edit one comment per destination`, async t => {
+    clock(t);
+    const f = fixture();
+    const reporter = f.reporter();
+    await reporter.target(99);
+    await reporter.report('plan');
+    await reporter.report('implementation');
+    await reporter.report('validation');
+    await reporter.report('implementation');
+    t.mock.timers.tick(INTERVAL);
+    await reporter.heartbeat();
+    await reporter.report(terminal);
+    const count = f.posts.length;
+    await f.reporter().report(terminal);
+    assert.equal(f.posts.length, count, 'delivered replay makes no public request');
+    assert.ok(count > 1, 'report trace contains multiple updates');
+    assert.equal(f.comments.size, 1, 'updates mutate a single actual comment');
+    assert.ok(f.posts.every(post => post.target === 99 && post.marker === `<!-- shrimp-factory:progress:${RUN_ID} -->`));
+    assert.match([...f.comments.values()][0], terminal === 'failed' ? /— Blocked/ : /— Completed/);
+  });
+}
 
 test('disabled reporting performs no database or GitHub traffic, including during work', async t => {
   clock(t);

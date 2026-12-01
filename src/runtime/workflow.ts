@@ -55,11 +55,9 @@ export class FactoryWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
           .bind(Date.now(), JSON.stringify(prepared.config), Date.now(), id).run();
       });
       await step.do('label-in-progress', currentRetry, () => github.addLabel(initial.issue_number, LABELS.running));
-      await step.do('pickup-comment', currentRetry, () => github.ensureComment(initial.issue_number,
-        `<!-- shrimp-factory:run:${id} -->`, `Shrimp has picked up this issue.\n\nFactory run: \`${id}\``));
       // If GitHub cannot create the draft yet, the issue remains the reporting
       // destination. Reporting/publication preparation must not block coding.
-      const draft = await step.do('early-draft-pull-request', currentRetry, () => reporter.during('early-draft', 'plan', async () => {
+      const draft = await step.do('early-draft-pull-request', currentRetry, async () => {
         try {
           const created = await github.ensureDraftPullRequest(branch, prepared.snapshot, title,
             `Closes #${initial.issue_number}\n\nImplementation in progress. Factory-managed progress updates appear below.\n\nFactory run: \`${id}\``);
@@ -69,8 +67,12 @@ export class FactoryWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
             .bind(created.pr.html_url, branch, prepared.snapshot.branch, Date.now(), id).run();
           await reporter.target(created.pr.number);
           return created;
-        } catch { await reporter.report('draft_unavailable'); return null; }
-      }));
+        } catch {
+          await reporter.report('plan');
+          await reporter.report('draft_unavailable');
+          return null;
+        }
+      });
       // Reattach on replay even when the early-draft step was cached.
       if (draft) await reporter.target(draft.pr.number);
       phase = 'execution_failed';
@@ -101,8 +103,6 @@ export class FactoryWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
       });
       phase = 'review_notification_failed';
       await step.do('label-review', currentRetry, () => github.addLabel(initial.issue_number, LABELS.review));
-      await step.do('pull-request-comment', currentRetry, () => github.ensureComment(initial.issue_number,
-        `<!-- shrimp-factory:pr:${id} -->`, `Ready for human review: ${pr.html_url}\n\nFactory run: \`${id}\``));
       await step.do('ready-for-review', currentRetry, () => github.markPullRequestReady(pr.number));
       await step.do('persist-completed', currentRetry, () => terminal(this.env, id, 'completed'));
       await reporter.report('completed');

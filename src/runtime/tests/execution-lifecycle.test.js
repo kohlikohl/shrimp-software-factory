@@ -56,20 +56,21 @@ for (const scenario of ['success', 'execution failure', 'early draft unavailable
     } }; } } };
   const branch = 'shrimp/issue-7-run1', baseSha = 'a'.repeat(40), draftSha = 'b'.repeat(40), treeSha = 'c'.repeat(40);
   let executed = 0, published = 0, destroyed = 0, headSha, pr;
-  const requests = [], comments = [];
+  const requests = [], comments = [], progressPosts = [];
   const progressComments = () => comments.filter(comment => comment.body.includes('shrimp-factory:progress:'));
   globalThis.__lifecycle = { async execute(_env, id, actualRepo, issue, config, options) {
     executed++; assert.equal(id, 'run1'); assert.equal(actualRepo.repository_id, 1); assert.equal(issue.title, 'Fix this'); assert.equal(config.version, 1);
     assert.deepEqual(options.snapshot, { branch: 'main', sha: baseSha });
-    assert.ok(progressComments().some(comment => comment.target === 7 && comment.body.includes('Inspect repository guidance')));
+    assert.ok(progressPosts.some(comment => comment.body.includes('Inspect repository guidance')));
     assert.equal(published, 0);
     if (noEarlyDraft) {
       assert.equal(pr, undefined);
-      assert.ok(progressComments().some(comment => comment.target === 7 && comment.body.includes('Draft pull request unavailable; continuing progress reporting on the originating issue')));
+      assert.ok(progressPosts.some(comment => comment.target === 7 && comment.body.includes('Draft pull request unavailable; continuing progress reporting on the originating issue')));
     }
     else {
       assert.equal(pr.draft, true); assert.equal(item.pr_url, pr.html_url);
-      assert.ok(progressComments().some(comment => comment.target === 1 && comment.body.includes('Inspect repository guidance')));
+      assert.ok(progressPosts.some(comment => comment.target === 1 && comment.body.includes('Inspect repository guidance')));
+      assert.equal(comments.filter(comment => comment.target === 7).length, 0);
     }
     if (failExecution) throw new Error('secret-token-must-not-persist');
     return { branch, base: 'main', summary: '</pre><script>untrusted</script>\u0000' };
@@ -98,7 +99,7 @@ for (const scenario of ['success', 'execution failure', 'early draft unavailable
     if (url.endsWith(`/git/commits/${baseSha}`)) return Response.json({ tree: { sha: treeSha } });
     if (url.endsWith('/git/commits')) {
       assert.equal(executed, 0);
-      assert.ok(progressComments().some(comment => comment.target === 7 && comment.body.includes('Inspect repository guidance')));
+      assert.equal(comments.length, 0, 'early draft is attempted before public progress');
       assert.equal(init.method, 'POST'); assert.equal(body.tree, treeSha); assert.deepEqual(body.parents, [baseSha]);
       return noEarlyDraft ? Response.json({}, { status: 503 }) : Response.json({ sha: draftSha });
     }
@@ -131,6 +132,15 @@ for (const scenario of ['success', 'execution failure', 'early draft unavailable
       pr.draft = false;
       return Response.json({ data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } } });
     }
+    if (/\/issues\/comments\/\d+$/.test(url)) {
+      assert.equal(init.method, 'PATCH');
+      const comment = comments.find(comment => comment.id === Number(url.split('/').at(-1)));
+      assert.ok(comment);
+      assert.ok(progressRow.lock_owner);
+      comment.body = body.body;
+      progressPosts.push({ ...comment });
+      return Response.json(comment);
+    }
     if (/\/issues\/\d+\/comments/.test(url)) {
       const target = Number(url.match(/\/issues\/(\d+)\/comments/)[1]);
       if (init.method === 'GET') return Response.json(comments.filter(comment => comment.target === target));
@@ -141,7 +151,9 @@ for (const scenario of ['success', 'execution failure', 'early draft unavailable
         assert.equal(JSON.parse(progressRow.state_json).target, target);
       }
       const comment = { id: comments.length + 1, target, body: body.body, user: { type: 'Bot' } };
-      comments.push(comment); return Response.json(comment);
+      comments.push(comment);
+      progressPosts.push({ ...comment });
+      return Response.json(comment);
     }
     if (url.includes('/labels')) return Response.json({});
     assert.fail(`Unexpected GitHub request: ${init.method} ${url}`);
@@ -163,7 +175,14 @@ for (const scenario of ['success', 'execution failure', 'early draft unavailable
   const progress = JSON.parse(progressRow.state_json);
   assert.equal(progress.activity, failExecution ? 'failed' : 'completed');
   assert.equal(progress.target, 1);
-  assert.equal(progress.attempts['early-draft'], 1);
+  assert.equal(progress.attempts['early-draft'], undefined);
+  assert.equal(options.has('pickup-comment'), false);
+  assert.equal(options.has('pull-request-comment'), false);
+  assert.equal(comments.filter(comment => comment.target === 7).length, noEarlyDraft ? 1 : 0);
+  assert.equal(comments.filter(comment => comment.target === 1).length, 1);
+  assert.equal(progressComments().length, noEarlyDraft ? 2 : 1);
+  assert.ok(progressPosts.length > progressComments().length);
+  assert.ok(progressPosts.every(comment => comment.body.includes('<!-- shrimp-factory:progress:run1 -->')));
   assert.equal(progress.completed.includes('draft_unavailable'), noEarlyDraft);
   assert.equal(progressRow.lock_owner, null);
   assert.equal(progressRow.lock_until, 0);
@@ -175,7 +194,7 @@ for (const scenario of ['success', 'execution failure', 'early draft unavailable
     assert.equal(item.error, 'execution_failed');
     assert.ok(!JSON.stringify(item).includes('secret-token'));
     assert.equal(pr.draft, true);
-    assert.ok(!requests.some(r => r.url.endsWith('/graphql') || r.init.method === 'PATCH'));
+    assert.ok(!requests.some(r => r.url.endsWith('/graphql') || (r.url.endsWith('/pulls/1') && r.init.method === 'PATCH')));
     assert.ok(progressComments().some(comment => comment.target === 1 && comment.body.includes('Workflow failed; human attention required')));
     assert.ok(!JSON.stringify({ item, progressRow, comments }).includes('secret-token'));
     return;
@@ -186,10 +205,10 @@ for (const scenario of ['success', 'execution failure', 'early draft unavailable
   assert.equal(pr.body, body);
   assert.match(body, /Closes #7/); assert.ok(!body.includes('<script>')); assert.ok(!body.includes('\u0000'));
   assert.match(body, /&lt;\/pre&gt;&lt;script&gt;untrusted&lt;\/script&gt;/); assert.match(body, /Validation/);
-  if (noEarlyDraft) assert.ok(progressComments().some(comment => comment.target === 7 && comment.body.includes('Publishing implementation branch')));
+  if (noEarlyDraft) assert.ok(progressPosts.some(comment => comment.target === 7 && comment.body.includes('Publishing implementation branch')));
   if (retryPublication) {
     assert.equal(progress.attempts.publication, 2);
-    assert.ok(progressComments().some(comment => comment.target === 1 && comment.body.includes('Retrying an execution or workflow operation')));
+    assert.ok(progressPosts.some(comment => comment.target === 1 && comment.body.includes('Retrying an execution or workflow operation')));
   }
   assert.ok(requests.some(r => r.init.body?.includes('shrimp:review')));
   assert.ok(sqls.findIndex(sql => sql.includes('SET pr_url')) < sqls.findIndex(sql => sql.includes('SET status = ?')));

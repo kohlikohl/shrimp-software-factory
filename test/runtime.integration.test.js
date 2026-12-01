@@ -27,6 +27,7 @@ test('production Worker bundle validates signed intake and D1 atomically admits 
     });
     const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
     const comments = [];
+    const progressWrites = [];
     const labelCalls = [];
     const githubCalls = [];
     let loseFirstCommentResponse = true;
@@ -44,10 +45,19 @@ test('production Worker bundle validates signed intake and D1 atomically admits 
         if (url.pathname.endsWith('/contents/factory.yaml')) return Response.json({ type: 'file', encoding: 'base64', content: Buffer.from(runtimeYaml).toString('base64'), size: Buffer.byteLength(runtimeYaml) });
         if (url.pathname.endsWith('/pulls')) return Response.json([]);
         if (url.pathname.includes('/git/')) return new Response(null, { status: 503 });
+        if (/\/issues\/comments\/\d+$/.test(url.pathname)) {
+          assert.equal(request.method, 'PATCH');
+          const comment = comments.find(comment => comment.id === Number(url.pathname.split('/').at(-1)));
+          assert.ok(comment);
+          Object.assign(comment, await request.json());
+          progressWrites.push({ ...comment });
+          return Response.json(comment);
+        }
         if (url.pathname.endsWith('/comments')) {
           if (request.method === 'POST') {
             const comment = await request.json();
-            comments.push({ ...comment, user: { type: 'Bot' } });
+            comments.push({ ...comment, id: comments.length + 1, user: { type: 'Bot' } });
+            progressWrites.push({ ...comments.at(-1) });
             // GitHub persisted the comment, but the response was lost/failed.
             if (loseFirstCommentResponse) { loseFirstCommentResponse = false; return new Response(null, { status: 503 }); }
             return Response.json({ id: comments.length });
@@ -124,9 +134,12 @@ test('production Worker bundle validates signed intake and D1 atomically admits 
     assert.equal(workflowStatus.status, 'errored', JSON.stringify({ workflowStatus, githubCalls, runs: await db.prepare('SELECT run_id,status,error FROM runs').all() }));
     const unprovisioned = await db.prepare('SELECT status,error,pr_url,cleanup_pending FROM runs WHERE run_id = ?').bind(admittedId).first();
     assert.deepEqual(unprovisioned, { status: 'failed', error: 'execution_failed', pr_url: null, cleanup_pending: 0 });
-    assert.equal(comments.length, 5); // Pickup, plan, draft fallback, sandbox initialization, failure.
-    assert.equal(comments.filter(comment => comment.body.includes('Shrimp has picked up')).length, 1);
-    assert.match(comments[0].body, /Shrimp has picked up this issue/);
+    assert.equal(comments.length, 1, 'all issue fallback progress edits one comment');
+    assert.equal(comments.filter(comment => comment.body.includes('Shrimp has picked up')).length, 0);
+    assert.ok(progressWrites.some(comment => comment.body.includes('Inspect repository guidance')));
+    assert.ok(progressWrites.some(comment => comment.body.includes('Draft pull request unavailable')));
+    assert.ok(progressWrites.length > comments.length);
+    assert.ok(progressWrites.every(comment => comment.body.includes(`<!-- shrimp-factory:progress:${admittedId} -->`)));
     assert.match(comments.at(-1).body, /Workflow failed/);
     const reporting = await db.prepare('SELECT state_json FROM run_progress WHERE run_id = ?').bind(admittedId).first();
     assert.equal(JSON.parse(reporting.state_json).activity, 'failed');

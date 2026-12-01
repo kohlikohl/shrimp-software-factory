@@ -85,7 +85,7 @@ export class ProgressReporter {
     const fingerprint = `${state.target}:${state.sequence}`;
     const heartbeat = state.delivered === fingerprint;
     if (heartbeat && !periodic) return;
-    const marker = `<!-- shrimp-factory:progress:${this.id}:${state.sequence} -->`;
+    const marker = `<!-- shrimp-factory:progress:${this.id} -->`;
     const owner = crypto.randomUUID();
     const lease = await this.env.DB.prepare('UPDATE run_progress SET lock_owner = ?, lock_until = ? WHERE run_id = ? AND lock_until <= ?')
       .bind(owner, Date.now() + 30_000, this.id, Date.now()).run();
@@ -111,15 +111,15 @@ export class ProgressReporter {
   report(activity: Activity): Promise<void> {
     return this.safe(async () => {
       const state = await this.load();
-      // Repeated Pi tools/turns are not new milestones. Keep comments bounded.
+      // Revisions track meaningful state changes, not separate comments.
       const changed = state.activity !== activity;
       state.activity = activity;
       if (activity === 'completed' || activity === 'failed') state.finishedAt ??= Date.now();
-      if (!state.completed.includes(activity) || changed && (activity === 'tool_failed' || activity === 'retry')) {
+      if (!state.completed.includes(activity) || changed) {
         if (!state.completed.includes(activity)) state.completed.push(activity);
         state.sequence++;
         await this.save(state); // Persist intent BEFORE attempting GitHub.
-      } else if (changed) await this.save(state);
+      }
       await this.post(state);
     });
   }

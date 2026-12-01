@@ -134,6 +134,34 @@ test('progress reconciles lost POST before retry and does not create duplicates'
   assert.equal(comments[0].body, '<!-- run -->\nHeartbeat');
 });
 
+for (const stableExists of [false, true]) {
+  test(`progress ${stableExists ? 'prefers exact stable marker' : 'reuses latest legacy sequence comment'} without POST`, async () => {
+    const marker = '<!-- shrimp-factory:progress:run-123 -->';
+    const comments = [
+      { id: 1, body: '<!-- shrimp-factory:progress:run-123:9 -->', user: { type: 'Bot' } },
+      { id: 2, body: '<!-- shrimp-factory:progress:run-123:10 -->', user: { type: 'Bot' } },
+      { id: 3, body: '<!-- shrimp-factory:progress:run-123:11 -->', user: { type: 'User' } },
+      { id: 4, body: '<!-- shrimp-factory:progress:run-1234:99 -->', user: { type: 'Bot' } },
+      { id: 5, body: '<!-- shrimp-factory:progress:run-123:invalid -->', user: { type: 'Bot' } },
+    ];
+    if (stableExists) comments.unshift({ id: 6, body: `${marker}\nold`, user: { type: 'Bot' } });
+    const expected = stableExists ? 6 : 2;
+    const { github, calls } = client((path, method, body) => {
+      if (method === 'GET') return Response.json(comments);
+      assert.equal(method, 'PATCH');
+      assert.equal(path, `/issues/comments/${expected}`);
+      comments.find(comment => comment.id === expected).body = body.body;
+      return Response.json({ id: expected });
+    });
+    for (const activity of ['Milestone', 'Heartbeat', 'Failed', 'Completed', 'Replay']) {
+      assert.equal(await github.upsertProgressComment(7, marker, activity), expected);
+    }
+    assert.equal(calls.filter(call => call.method === 'POST').length, 0);
+    assert.equal(comments.length, stableExists ? 6 : 5);
+    assert.equal(comments.find(comment => comment.id === expected).body, `${marker}\nReplay`);
+  });
+}
+
 test('one reporting deadline covers authentication and pagination without issuing writes after expiry', async t => {
   const controller = new AbortController();
   t.mock.method(AbortSignal, 'timeout', milliseconds => {

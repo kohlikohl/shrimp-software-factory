@@ -178,12 +178,19 @@ export class GitHub {
     // response reconciliation. Reporting must not consume a Workflow timeout.
     const signal = AbortSignal.timeout(5_000);
     if (!marker) throw new Error('Progress marker is required');
+    const progress = /^<!-- shrimp-factory:progress:([a-zA-Z0-9_-]+) -->$/.exec(marker);
+    const legacy = progress ? new RegExp(`<!-- shrimp-factory:progress:${progress[1]}:\\d+ -->`) : undefined;
     const find = async (): Promise<{ id: number } | undefined> => {
+      let previous: { id: number } | undefined;
       for (let page = 1; ; page++) {
         const comments = await this.call<Array<{ id: number; body: string; user?: { type?: string } }>>(`${this.path}/issues/${number}/comments?per_page=100&page=${page}`, 'GET', undefined, false, signal);
         const found = comments.find(comment => comment.user?.type === 'Bot' && comment.body.includes(marker));
         if (found) return found;
-        if (comments.length < 100) return undefined;
+        // Upgrade an existing run in place, reusing its latest legacy comment.
+        for (const comment of comments) {
+          if (comment.user?.type === 'Bot' && legacy?.test(comment.body)) previous = comment;
+        }
+        if (comments.length < 100) return previous;
       }
     };
     const content = { body: `${marker}\n${body}` };
