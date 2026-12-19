@@ -33,7 +33,7 @@ test('production Worker bundle validates signed intake and D1 atomically admits 
     let loseFirstCommentResponse = true;
     let runtimeYaml = DEFAULT_FACTORY_YAML;
     const runtimeOptions = {
-      modules: true, script: await readFile(join(dir, 'bundle', 'worker.js'), 'utf8'), compatibilityDate: '2026-04-01', compatibilityFlags: ['nodejs_compat'],
+      modules: true, script: await readFile(join(dir, 'bundle', 'worker.js'), 'utf8'), compatibilityDate: config.compatibility_date, compatibilityFlags: config.compatibility_flags,
       bindings: { GITHUB_WEBHOOK_SECRET: 'test-secret', GITHUB_APP_ID: '1', GITHUB_PRIVATE_KEY: privateKey, DEPLOYMENT_ID: id },
       outboundService: async request => {
         const url = new URL(request.url);
@@ -79,11 +79,13 @@ test('production Worker bundle validates signed intake and D1 atomically admits 
     // Bootstrap must be healthy before an App exists, while intake remains closed.
     mf = new Miniflare(convertV4MiniflareOptions({ ...runtimeOptions, bindings: { DEPLOYMENT_ID: id } }));
     let db = await mf.getD1Database('DB');
-    const sql = (await Promise.all(['0001_runtime.sql', '0002_execution.sql', '0003_progress.sql'].map(name => readFile(`src/runtime/migrations/${name}`, 'utf8')))).join('\n').replace(/--[^\n]*/g, '');
+    const sql = (await Promise.all(['0001_runtime.sql', '0002_execution.sql', '0003_progress.sql', '0004_browser.sql'].map(name => readFile(`src/runtime/migrations/${name}`, 'utf8')))).join('\n').replace(/--[^\n]*/g, '');
     await db.batch(sql.split(';').map(s => s.trim()).filter(Boolean).map(s => db.prepare(s)));
     const health = await (await mf.dispatchFetch('https://shrimp.test/health')).json();
     assert.equal(health.ok, true);
     assert.equal(health.deploymentId, id);
+    assert.equal((await mf.dispatchFetch('https://shrimp.test/__shrimp/browser/smoke', { method: 'POST' })).status, 401);
+    assert.equal((await mf.dispatchFetch('https://shrimp.test/__shrimp/browser/artifacts/00000000-0000-0000-0000-000000000000/screenshot.png')).status, 401);
     const bootstrapResponse = await mf.dispatchFetch('https://shrimp.test/webhooks/github', {
       method: 'POST', body: '{}', headers: {
         'x-github-event': 'ping',

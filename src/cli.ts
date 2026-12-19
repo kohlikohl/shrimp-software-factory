@@ -8,6 +8,8 @@ import { detectRepository, onboard } from './init/index.js';
 import { GitHubProvider } from './auth/github.js';
 import { OpenAIProvider } from './auth/openai.js';
 import type { AuthProvider, ProviderId } from './auth/types.js';
+import { preparePrompt } from './prepare.js';
+import { browserSmoke } from './browser.js';
 
 const store = new FileCredentialStore();
 const providers: Record<ProviderId, AuthProvider> = { github: new GitHubProvider(store), openai: new OpenAIProvider(store), cloudflare: new CloudflareProvider(store) };
@@ -31,6 +33,14 @@ program.command('init').description('Authenticate integrations and deploy your s
     if (!await providers.github.validate()) throw new Error('GitHub credential validation failed.');
   } });
 });
+const install = program.command('install').description('Print setup instructions for an agent to follow in the target repository');
+install.command('visual-verification').description('Print a repo-specific prompt to prepare the app for browser QA (read-only)')
+  .option('--path <directory>', 'Target repository directory', '.')
+  .action(async options => { process.stdout.write(await preparePrompt(options.path)); });
+const browser = program.command('browser').description('Verify managed browser infrastructure');
+browser.command('smoke').description('Test the built-in fixture through an authenticated Sandbox preview (not your app)')
+  .option('--output <file>', 'Save the private screenshot locally; never overwrite an existing file')
+  .action(async options => { const result = await browserSmoke(store, { output: options.output }); console.log(JSON.stringify(result, null, 2)); });
 const auth = program.command('auth').description('Manage provider authentication');
 auth.command('status').description('Show authentication status').action(async () => { for (const id of ['github', 'openai', 'cloudflare'] as ProviderId[]) { const s = await providers[id].status(); console.log(`${id}: ${s.authenticated ? 'authenticated' : 'not authenticated'}${s.detail ? ` (${s.detail})` : ''}`); } });
 auth.command('login <provider>').description('Authenticate a provider').action(async name => { const p = providers[providerId(name)]; await p.authenticate({ force: true }); if (!await p.validate()) throw new Error('Credential validation failed.'); console.log(`${p.id} authentication validated.`); });

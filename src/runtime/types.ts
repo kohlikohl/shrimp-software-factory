@@ -11,6 +11,9 @@ export interface Env {
   GITHUB_PRIVATE_KEY: string;
   GITHUB_WEBHOOK_SECRET: string;
   DEPLOYMENT_ID?: string;
+  BROWSER?: BrowserRun;
+  ARTIFACTS?: R2Bucket;
+  BROWSER_ADMIN_TOKEN?: string;
 }
 export interface QueueEvent { deliveryId: string }
 export interface WorkflowParams { runId: string }

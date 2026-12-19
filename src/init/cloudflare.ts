@@ -8,14 +8,17 @@ import type { GitHubCredentials } from '../auth/github.js';
 import type { OpenAICredential } from '../auth/openai.js';
 import { wranglerArgs } from '../auth/providers.js';
 import { run, type Run, type Repository } from './process.js';
-import { deploymentState, saveDeployment, type Deployment } from './state.js';
+import { deploymentState, getBrowserAdminToken, saveDeployment, type Deployment } from './state.js';
 import { progress } from './progress.js';
 
 export function wranglerConfig(state: Deployment, workerPath = fileURLToPath(new URL('../runtime/worker.js', import.meta.url)), imagePath = fileURLToPath(new URL('../runtime/sandbox/Dockerfile', import.meta.url))) {
   return {
     name: state.id, account_id: state.accountId, main: workerPath, compatibility_date: '2026-04-01', workers_dev: true,
-    compatibility_flags: ['nodejs_compat'],
+    // Preview Requests carry cancellation signals across Sandbox Durable Object RPC.
+    compatibility_flags: ['nodejs_compat', 'enable_abortsignal_rpc'],
     vars: { DEPLOYMENT_ID: state.id },
+    browser: { binding: 'BROWSER' },
+    r2_buckets: [{ binding: 'ARTIFACTS', bucket_name: `${state.id}-artifacts` }],
     durable_objects: { bindings: [{ name: 'SANDBOX', class_name: 'Sandbox' }, { name: 'OPENAI_CREDENTIALS', class_name: 'OpenAICredentials' }] },
     migrations: [{ tag: 'v1-sandbox-oauth', new_sqlite_classes: ['Sandbox', 'OpenAICredentials'] }],
     containers: [{ class_name: 'Sandbox', image: imagePath, max_instances: 10, instance_type: 'standard-1' }],
@@ -39,6 +42,7 @@ function loggedWrangler(execute: Run, cwd: string, env: NodeJS.ProcessEnv, log: 
       'queues info': 'Checking Cloudflare Queue', 'queues create': 'Creating Cloudflare Queue',
       'd1 migrations': 'Applying D1 migrations', 'secret bulk': 'Uploading runtime secrets (output hidden)',
       'd1 execute': 'Registering repository in D1',
+      'r2 bucket': 'Provisioning private R2 browser artifacts',
     };
     const label = deploy ? 'Deploying Worker, Workflow and Sandbox image (Docker build/push may take several minutes)'
       : labels[args.slice(0, 2).join(' ')] ?? 'Running Cloudflare provisioning command';
@@ -98,6 +102,28 @@ export async function provision(store: CredentialStore, state: Deployment, optio
       try { await wrangler(['queues', 'create', queueName]); }
       catch (error) { try { await wrangler(['queues', 'info', queueName]); } catch { throw error; } }
     }
+    const bucketName = `${state.id}-artifacts`;
+    try {
+      // Wrangler 4.169 lists labelled fields, not JSON. Match only complete name fields.
+      const bucketExists = async () => stripVTControlCharacters((await wrangler(['r2', 'bucket', 'list'])).stdout)
+        .split(/\r?\n/).some(line => /^\s*name:\s*(\S+)\s*$/.exec(line)?.[1] === bucketName);
+      if (!await bucketExists()) {
+        try { await wrangler(['r2', 'bucket', 'create', bucketName]); }
+        catch (error) {
+          // A concurrent init or a lost create response may already have created it.
+          let exists = false;
+          try { exists = await bucketExists(); } catch { /* Preserve the original create failure. */ }
+          if (!exists) throw error;
+        }
+      }
+      // This dedicated managed bucket stays private; never configure public R2 access.
+      const lifecycle = join(dir, 'browser-lifecycle.json');
+      await writeFile(lifecycle, JSON.stringify({ rules: [{ id: 'browser-artifacts-expiry', enabled: true, conditions: { prefix: 'browser/' }, deleteObjectsTransition: { condition: { type: 'Age', maxAge: 7 * 86400 } } }] }), { mode: 0o600 });
+      await wrangler(['r2', 'bucket', 'lifecycle', 'set', bucketName, '--file', lifecycle, '--force']);
+    } catch (error) {
+      if (!(error instanceof Error) || !/\bbilling\b|\benable R2\b|\bR2 (?:is )?not enabled\b|\b10042\b/i.test(error.message)) throw error;
+      throw new Error(`Cloudflare R2 must be enabled for private browser artifacts. Enabling R2 may require account billing setup outside Shrimp.\n\nTo fix:\n  1. Open https://dash.cloudflare.com/${encodeURIComponent(state.accountId)}/r2/overview and enable R2 for this account.\n  2. Review and accept any billing requirements in Cloudflare yourself; Shrimp does not purchase a plan.\n\nThen retry:\n  shrimp init`, { cause: error });
+    }
     const imagePath = fileURLToPath(new URL('sandbox/Dockerfile', assets));
     await writeFile(join(dir, 'wrangler.json'), JSON.stringify(wranglerConfig(state, workerPath, imagePath)), { mode: 0o600 });
     await wrangler(['d1', 'migrations', 'apply', 'DB', '--remote']);
@@ -120,6 +146,9 @@ export async function provision(store: CredentialStore, state: Deployment, optio
     const url = urls?.find(value => new URL(value).hostname.startsWith(`${state.id}.`)) ?? state.url;
     if (!url || !new URL(url).hostname.startsWith(`${state.id}.`) || new URL(url).protocol !== 'https:') throw new Error('Wrangler did not report a deployment URL. Enable workers.dev for this account and rerun shrimp init.');
     await saveDeployment(store, state, { url });
+    const browserAdminToken = await getBrowserAdminToken(store, state, true);
+    try { await wrangler(['secret', 'bulk'], JSON.stringify({ BROWSER_ADMIN_TOKEN: browserAdminToken })); }
+    catch { throw new Error('Could not upload browser administration credentials. Rerun shrimp init to resume.'); }
     await progress(`Checking deployed Worker health at ${url}`, async () => {
       const response = await (options.fetch ?? fetch)(`${url}/health`, { signal: AbortSignal.timeout(30_000) });
       if (!response.ok) throw new Error(`Worker health validation failed (HTTP ${response.status}). Rerun shrimp init after checking the Cloudflare deployment.`);

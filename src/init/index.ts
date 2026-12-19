@@ -32,7 +32,7 @@ export async function onboard(store: CredentialStore, repository: Repository, op
     throw new Error('This deployment is bound to an existing GitHub App. Restore its credentials before rerunning shrimp init; refusing to create a replacement App.');
   }
   log(`Provisioning ${state.id} in your Cloudflare account. Rerun shrimp init to resume if interrupted.`);
-  log('Sandbox deployment requires Workers Paid ($5/month plus usage beyond included allowances) and a running Docker daemon. The first image build/push can take several minutes.');
+  log('Sandbox deployment requires Workers Paid ($5/month plus usage beyond included allowances), enabled R2, Browser Run access, and a running Docker daemon. The first image build/push can take several minutes.');
   const url = await provision(store, state, options);
   const webhookUrl = `${url}/webhooks/github`;
   if (options.authenticateGitHub) await options.authenticateGitHub(webhookUrl);
@@ -61,5 +61,6 @@ export async function onboard(store: CredentialStore, repository: Repository, op
   }
   await progress('Preparing repository labels and factory.yaml', () => configureRepository(access.client, repository, repository.root ?? options.cwd ?? process.cwd()), log);
   log(`Shrimp deployed: ${url}\nRepository registered: ${repository.fullName}\nCommit and push factory.yaml (existing files were preserved).\nFirst run: add shrimp:ready to an open issue after pushing factory.yaml to the default branch.\nChatGPT OAuth refresh is managed by a private, serialized deployment credential broker when model authentication is configured. Agents receive only expiring access tokens; no API key or second login is required.`);
+  log('Browser infrastructure: run shrimp browser smoke to verify the built-in fixture. To prepare this application, tell your agent: Execute shrimp install visual-verification and follow the prompt. Application-level browser QA is not enabled automatically.');
   return { url, deploymentId: state.id };
 }

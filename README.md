@@ -4,7 +4,7 @@ A self-hosted, event-driven issue-to-PR software factory. Cloudflare Workflows r
 
 ## Install and initialize
 
-Requires Node.js **22.12+**, npm, Git, a GitHub repository, and a Cloudflare account on the **Workers Paid plan ($5/month plus usage beyond included allowances)** with Workers, Queues, D1, Workflows, and Containers/Sandbox available. A free Workers account cannot deploy the Sandbox; Workers Paid is separate from a website's Free/Pro plan. Building the Sandbox image during initialization also requires a running Docker daemon. Register a Cloudflare `workers.dev` subdomain before initialization.
+Requires Node.js **22.12+**, npm, Git, a GitHub repository, and a Cloudflare account on the **Workers Paid plan ($5/month plus usage beyond included allowances)** with Workers, Queues, D1, Workflows, Containers/Sandbox, managed Browser Run, and R2 available. R2 must be enabled for the account; Cloudflare may require billing activation before CLI provisioning can proceed. A free Workers account cannot deploy the Sandbox; Workers Paid is separate from a website's Free/Pro plan. Building the Sandbox image during initialization also requires a running Docker daemon. Register a Cloudflare `workers.dev` subdomain before initialization.
 
 ```sh
 npm install -g shrimp-software-factory
@@ -46,6 +46,38 @@ approval:
 ```
 
 The versioned parser rejects malformed YAML and unsupported configuration; the editor-facing schema is `schemas/factory.v1.schema.json`. Concurrency is bounded to 1–10 and retries to 0–10. Optional `progress` settings default to `enabled: true` and `intervalSeconds: 180`, including when either field is omitted. Set `progress.enabled: false` to disable all factory progress comments (the draft-PR lifecycle remains enabled). The interval must be an integer from 30 to 3600 seconds (inclusive), even when updates are disabled. Retry limits apply to deterministic durable Workflow steps (such as publication, notifications, and cleanup), not new run records. Agent execution is attempted once and is not automatically retried, to avoid repeating untrusted side effects. Future configuration features require an explicit schema extension/version rather than silently accepting unknown keys. Configuration is repository-specific, contains no credentials, and cannot change enforced lifecycle labels or provider security policies. `issue-to-pr` is the execution preset. Pi defaults are version-controlled under [`pi/`](pi/README.md) and included in the npm distribution.
+
+## Visual verification setup
+
+Tell your coding agent:
+
+> Execute `shrimp install visual-verification` and follow the prompt.
+
+```sh
+# In the target application checkout (no cloud authentication needed):
+shrimp install visual-verification
+# Or inspect another directory:
+shrimp install visual-verification --path ./my-app
+```
+
+This command **prints instructions, not a script**, and does not modify the repository, install dependencies, or deploy infrastructure. It inspects bounded, selected package metadata and known file names without reading credentials or executing repository commands. The agent following the prompt prepares reproducible startup/readiness and disposable test data, documents preview-origin constraints in `SHRIMP_BROWSER.md`, creates app-specific `DESIGN.md` guidance, and adds appropriate browser tests. Review the agent's changes and actual validation results. `SHRIMP_BROWSER.md` is human/agent guidance, not an automatically consumed configuration file; do not add unsupported browser fields to `factory.yaml`.
+
+### Verify managed browser infrastructure
+
+Fresh `shrimp init` provisions a Browser binding, a private deployment-owned R2 bucket with seven-day expiry under `browser/`, and a separate browser administration secret. No custom domain, wildcard DNS, tunnel, local browser installation, or additional server is needed for this first smoke test. Runtime browser access uses the Worker binding; Cloudflare account credentials are not given to the browser or agent. The local browser administration credential stays in Shrimp's owner-only credential profile and is uploaded privately as a Worker secret.
+
+```sh
+shrimp init
+shrimp browser smoke
+# Optionally download the private screenshot; refuses to overwrite an existing file:
+shrimp browser smoke --output ./shrimp-browser-smoke.png
+```
+
+The smoke test starts a **built-in fixture**, not your repository's application, in a fresh Sandbox on port 8080 (3000 is reserved for Sandbox control). A managed browser reaches it through an authenticated, short-lived path on the existing Worker URL, loads relative assets, performs an interaction, and saves evidence in private R2. Only one smoke run is admitted at a time; unresolved cleanup prevents another launch. Preview authorization is separate from administration, scoped to its run, and revoked during cleanup. Artifacts are available only through authenticated administration routes and expire after seven days. The screenshot/report paths in the CLI JSON are not public URLs. Failed smoke requests report a run ID, fixed execution stage, and safe error code when available; raw exceptions and credentials are never printed.
+
+The smoke has a bounded execution deadline and explicit teardown, with scheduled cleanup recovery. These controls are **not an absolute billing cap**: provider failures or delayed cleanup can extend resource usage. Do not retry repeatedly after an ambiguous failure. Interrupted launches or forwarding requests whose completion cannot be proven retain cleanup debt and block new smoke runs rather than guessing that resources are gone. Sandbox, browser, model, and storage usage have separate billing/allowances.
+
+**Current boundary:** this proves only the infrastructure path when run against a live deployment. It does not yet start consumer apps automatically, give the issue-to-PR QA agent interactive browser tools, evaluate design guidelines, or gate PRs on visual review. The path-prefix fixture proxy is not a general-purpose application preview: real apps still need verified asset, redirect, authentication, and WebSocket handling. The setup prompt prepares the repository for that next milestone without claiming it is already integrated.
 
 ## Pi runtime configuration
 
@@ -121,6 +153,7 @@ Local profile: `$XDG_CONFIG_HOME/shrimp` or `~/.config/shrimp`; override with `S
 - **Missing repository access:** install the App on the target repository and accept updated permissions; rerun `shrimp init`.
 - **Missing `workers.dev` subdomain:** complete Workers onboarding and register your account's subdomain in the [Cloudflare dashboard](https://dash.cloudflare.com/), then rerun `shrimp init`.
 - **Webhook conflict:** do not overwrite another deployment's endpoint. Use its original local Shrimp profile or a separate GitHub App for a new deployment.
+- **Browser preview fails with `rpc_serialization_disabled`:** the deployed Worker needs `enable_abortsignal_rpc` to forward deadline-signaled Requests to Sandbox. Rebuild a source checkout with `npm run build`, then rerun `shrimp init` from the application checkout to deploy the current configuration before retrying `shrimp browser smoke`. Real local Workers RPC tests cover both the old failure and cancellation propagation with the flag enabled.
 - **Provisioning interrupted:** rerun `shrimp init` with the same profile and Cloudflare account. Do not delete the profile to retry. Resource creation/deployment may incur Cloudflare charges.
 - **No progress comment on the PR or fallback issue:** verify the config is pushed to the default branch, the issue is open and labeled, the App has issues-write permission, and GitHub App settings → Advanced → Recent Deliveries shows successful delivery. Check Cloudflare Worker logs, Queues, Workflows, and D1 run records for matching IDs. Do not paste secret-bearing diagnostic output into issues.
 - **Pending run:** the repository may be at its concurrency limit. Scheduled reconciliation retries pending work; closing the issue or removing the trigger label prevents admission.
@@ -140,7 +173,7 @@ npm run lint
 npm pack --dry-run
 ```
 
-`npm test` builds first, then runs Node's test runner. Tests use temporary local profiles, mocked provider/Cloudflare interfaces, and native local `workerd`/Miniflare runtime tests. The production Wrangler bundle is exercised with real local D1, Queue and Workflow bindings, mocked GitHub HTTP, mutable progress-comment response-loss retry, and terminal failure cleanup. They must not require live credentials. Database migrations and Worker assets ship with the npm package. The [minimal Sandbox image](src/runtime/sandbox/README.md) uses a multi-stage build, retaining Node/npm, Git, the standalone Sandbox control server and full Pi production dependencies without duplicate runtimes or build caches. Its measured linux/amd64 payload is about 179 MB compressed (550 MB in uncompressed layers). Optional Sandbox tunnels, interpreter pools, snapshots and bucket mounts are not included; the factory uses command/file APIs.
+`npm test` builds first, then runs Node's test runner. Tests use temporary local profiles, mocked provider/Cloudflare interfaces, and native local `workerd`/Miniflare runtime tests. The production Wrangler bundle is exercised with real local D1, Queue and Workflow bindings, mocked GitHub HTTP, mutable progress-comment response-loss retry, and terminal failure cleanup. They must not require live credentials. Database migrations and Worker assets ship with the npm package. The [minimal Sandbox image](src/runtime/sandbox/README.md) uses a multi-stage build, retaining Node/npm, Git, the standalone Sandbox control server and full Pi production dependencies without duplicate runtimes or build caches. Its measured linux/amd64 payload is about 179 MB compressed (550 MB in uncompressed layers). Optional Sandbox tunnels, interpreter pools, snapshots and bucket mounts are not included; the factory uses command/file APIs and the browser smoke forwards bounded fixture HTTP responses through the Sandbox container API. Chromium runs in managed Browser Run, not the Sandbox image.
 
 ### Manual end-to-end checklist (requires live accounts)
 
@@ -151,5 +184,6 @@ npm pack --dry-run
 5. With concurrency one, trigger two issues; verify one stays pending until capacity is available. Remove its label or close it before admission and verify it does not start.
 6. Interrupt initialization and rerun with the same profile. Then initialize a second repository; confirm both registrations share infrastructure and App endpoint.
 7. Break configuration or permissions and inspect failure/retry behavior and persisted error state. Restore access afterward.
+8. Run `shrimp browser smoke --output ./smoke.png`. Confirm the fixture interaction succeeds, the private screenshot downloads, unauthenticated preview/artifact requests are denied, and browser/Sandbox resources are cleaned up. Check R2 privacy and lifecycle expiry. Local mocks do not prove this managed-browser-to-Sandbox path.
 
 **Validation boundary:** local Workflow/D1 tests and mocked lifecycle tests do not prove a live issue-to-PR execution. The linux/amd64 Sandbox image was built, Pi's real SDK loaded both native extensions, and a disposable bug fixture was implemented and tested using the existing delegated ChatGPT authorization (no second login or platform API key). A separate SDK lifecycle smoke check used mocked inference. Live preflight found the existing installation still grants only contents read and issues write, with no PR permission. A real PR demonstration remains blocked until its owner upgrades App permissions and approves the installation update; no deployment or PR was claimed.

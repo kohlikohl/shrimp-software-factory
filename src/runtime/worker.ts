@@ -2,6 +2,7 @@ import { LABELS } from './config.js';
 import { dispatch, log, recover } from './dispatcher.js';
 import { delivery, enqueue, repository } from './store.js';
 import { recoverProgress } from './progress-recovery.js';
+import { browserRequest, recoverBrowsers } from './browser.js';
 import type { Env, QueueEvent } from './types.js';
 export { FactoryWorkflow } from './workflow.js';
 export { Sandbox } from '@cloudflare/sandbox';
@@ -67,6 +68,8 @@ export async function webhook(request: Request, env: Env): Promise<Response> {
 
 const worker: ExportedHandler<Env, QueueEvent> = {
   async fetch(request, env) {
+    const browser = await browserRequest(request, env);
+    if (browser) return browser;
     const path = new URL(request.url).pathname;
     if (request.method === 'GET' && path === '/health') {
       try {
@@ -91,6 +94,6 @@ const worker: ExportedHandler<Env, QueueEvent> = {
       }
     }
   },
-  async scheduled(_controller, env, ctx) { ctx.waitUntil(Promise.all([recover(env), recoverProgress(env)])); },
+  async scheduled(_controller, env, ctx) { ctx.waitUntil(Promise.all([recover(env), recoverProgress(env), recoverBrowsers(env)])); },
 };
 export default worker;

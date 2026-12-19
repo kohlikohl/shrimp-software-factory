@@ -4,7 +4,7 @@ import { mkdtemp, rm, stat, mkdir, readFile, readdir, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseGitHubRemote, detectRepository } from '../dist/init/process.js';
-import { deploymentState } from '../dist/init/state.js';
+import { deploymentState, getBrowserAdminToken } from '../dist/init/state.js';
 import { FileCredentialStore } from '../dist/storage.js';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { provision, finalizeProvision } from '../dist/init/cloudflare.js';
@@ -37,7 +37,19 @@ test('deployment ID is secure, account-specific, stable under shared credential-
     const a = new FileCredentialStore(); const b = new FileCredentialStore();
     const ids = await Promise.all([deploymentState(a, 'account-a', 123), deploymentState(b, 'account-a', 123)]);
     assert.equal(ids[0].id, ids[1].id); assert.match(ids[0].id, /^shrimp-[a-f0-9]{24}$/);
-    assert.notEqual((await deploymentState(a, 'account-b', 123)).id, ids[0].id);
+    await assert.rejects(getBrowserAdminToken(a, ids[0]), /Run shrimp init first/);
+    const tokens = await Promise.all([getBrowserAdminToken(a, ids[0], true), getBrowserAdminToken(b, ids[1], true)]);
+    assert.equal(tokens[0], tokens[1]); assert.match(tokens[0], /^[a-f0-9]{64}$/);
+    assert.equal(await getBrowserAdminToken(a, ids[0]), tokens[0]);
+    assert.equal(JSON.stringify((await a.get('deployment:account-a')).config).includes(tokens[0]), false);
+    const other = await deploymentState(a, 'account-b', 123);
+    assert.notEqual(other.id, ids[0].id);
+    assert.notEqual(await getBrowserAdminToken(a, other, true), tokens[0]);
+    await assert.rejects(getBrowserAdminToken(a, { ...ids[0], id: other.id }, true), /binding changed/);
+    await assert.rejects(getBrowserAdminToken(a, { ...ids[0], appId: 456 }), /binding changed/);
+    const browserRecord = await a.get(`browser-admin:account-a:${ids[0].id}`);
+    await a.set({ ...browserRecord, config: { ...browserRecord.config, deploymentId: other.id } });
+    await assert.rejects(getBrowserAdminToken(a, ids[0], true), /credential binding/);
     await assert.rejects(deploymentState(a, 'account-a', 456), /different GitHub App/);
     const bootstrap = await deploymentState(a, 'account-bootstrap');
     assert.equal(bootstrap.appId, undefined);
@@ -69,7 +81,7 @@ async function provisioningFixture(callback) {
   };
   const state = await deploymentState(store, 'account-123', credentials.appId);
   const calls = []; const directories = new Set(); const configs = []; const logs = [];
-  const cloud = { databases: [], queue: false, failAfterDatabaseCreate: false, failNextQueueCreate: false, healthId: state.id };
+  const cloud = { databases: [], buckets: [], queue: false, failAfterDatabaseCreate: false, failNextQueueCreate: false, healthId: state.id };
   const url = `https://${state.id}.account.workers.dev`;
   const options = {
     log: message => logs.push(message),
@@ -79,11 +91,13 @@ async function provisioningFixture(callback) {
       assert.equal(command, 'npx'); assert.deepEqual(args.slice(0, 2), ['--yes', 'wrangler@4.169.0']);
       assert.equal(options.env.CLOUDFLARE_ACCOUNT_ID, state.accountId);
       assert.equal(options.env.CI, 'true'); directories.add(options.cwd);
-      for (const secret of [credentials.privateKey, credentials.webhookSecret]) assert.equal(JSON.stringify(args).includes(secret), false);
+      const browserToken = records[`browser-admin:${state.accountId}:${state.id}`]?.credentials?.token;
+      const secrets = [credentials.privateKey, credentials.webhookSecret, ...(browserToken ? [browserToken] : [])];
+      for (const secret of secrets) assert.equal(JSON.stringify(args).includes(secret), false);
       for (const entry of await readdir(options.cwd, { recursive: true, withFileTypes: true })) {
         if (!entry.isFile()) continue;
         const contents = await readFile(join(entry.parentPath ?? entry.path, entry.name), 'utf8');
-        for (const secret of [credentials.privateKey, credentials.webhookSecret]) assert.equal(contents.includes(secret), false, 'no credential temp files');
+        for (const secret of secrets) assert.equal(contents.includes(secret), false, 'no credential temp files');
       }
       const parts = args.slice(2); calls.push({ args: parts, input: options.input });
       const operation = parts.slice(0, 2).join(' ');
@@ -96,6 +110,24 @@ async function provisioningFixture(callback) {
       } else if (operation === 'queues create') {
         if (cloud.failNextQueueCreate) { cloud.failNextQueueCreate = false; throw new Error('Temporary queue creation failure'); }
         cloud.queue = true;
+      } else if (operation === 'r2 bucket') {
+        assert.equal(parts.includes('--json'), false);
+        if (parts[2] === 'list') {
+          if (cloud.bucketListError) throw cloud.bucketListError;
+          return { stdout: cloud.buckets.map(name => `name:          ${name}\ncreation_date: 2026-04-01`).join('\n\n'), stderr: '' };
+        }
+        if (parts[2] === 'create') {
+          if (cloud.bucketCreateError) {
+            if (cloud.bucketRace) cloud.buckets.push(parts[3]);
+            if (cloud.bucketRecheckError) cloud.bucketListError = cloud.bucketRecheckError;
+            throw cloud.bucketCreateError;
+          }
+          cloud.buckets.push(parts[3]);
+        } else if (parts[2] === 'lifecycle') {
+          assert.deepEqual(parts.slice(2, 6), ['lifecycle', 'set', `${state.id}-artifacts`, '--file']);
+          assert.equal(parts[7], '--force');
+          assert.deepEqual(JSON.parse(await readFile(parts[6], 'utf8')), { rules: [{ id: 'browser-artifacts-expiry', enabled: true, conditions: { prefix: 'browser/' }, deleteObjectsTransition: { condition: { type: 'Age', maxAge: 604800 } } }] });
+        } else assert.fail(`Unexpected R2 command ${parts.join(' ')}`);
       } else if (parts[0] === 'deploy') {
         if (cloud.deployError) throw cloud.deployError;
         configs.push(JSON.parse(await readFile(join(options.cwd, 'wrangler.json'), 'utf8')));
@@ -163,11 +195,19 @@ test('provisioning resumes idempotently and uses private stdin secrets, packaged
       assert.equal(fileURLToPath(pathToFileURL(config.main)), join(assetsDir, 'worker.js'));
       assert.deepEqual(config.triggers, { crons: ['* * * * *'] });
       assert.deepEqual(config.vars, { DEPLOYMENT_ID: state.id });
+      assert.deepEqual(config.browser, { binding: 'BROWSER' });
+      assert.deepEqual(config.r2_buckets, [{ binding: 'ARTIFACTS', bucket_name: `${state.id}-artifacts` }]);
       assert.equal(config.d1_databases[0].binding, 'DB'); assert.equal(config.d1_databases[0].database_id, 'database-123');
       assert.equal(config.queues.producers[0].binding, 'EVENTS'); assert.equal(config.queues.consumers[0].queue, `${state.id}-events`);
       assert.equal(config.workflows[0].binding, 'FACTORY_WORKFLOW'); assert.equal(config.workflows[0].class_name, 'FactoryWorkflow');
     }
-    const uploads = calls.filter(call => call.args[0] === 'secret'); assert.equal(uploads.length, 2);
+    assert.deepEqual(cloud.buckets, [`${state.id}-artifacts`]);
+    assert.equal(calls.filter(call => call.args.slice(0, 3).join(' ') === 'r2 bucket create').length, 1);
+    const browserUploads = calls.filter(call => call.input && JSON.parse(call.input).BROWSER_ADMIN_TOKEN);
+    assert.equal(browserUploads.length, 2);
+    assert.equal(browserUploads[0].input, browserUploads[1].input);
+    assert.match(JSON.parse(browserUploads[0].input).BROWSER_ADMIN_TOKEN, /^[a-f0-9]{64}$/);
+    const uploads = calls.filter(call => call.args[0] === 'secret' && !JSON.parse(call.input).BROWSER_ADMIN_TOKEN); assert.equal(uploads.length, 2);
     for (const call of uploads) {
       assert.deepEqual(call.args, ['secret', 'bulk']);
       assert.deepEqual(JSON.parse(call.input), { GITHUB_APP_ID: '123', GITHUB_PRIVATE_KEY: credentials.privateKey, GITHUB_WEBHOOK_SECRET: credentials.webhookSecret });
@@ -176,6 +216,64 @@ test('provisioning resumes idempotently and uses private stdin secrets, packaged
     assert.ok(calls.filter(call => call.input).every(call => call.args[0] === 'secret'));
     const registration = calls.find(call => call.args[1] === 'execute').args;
     assert.ok(registration.includes('--remote')); assert.match(registration.at(-1), /repositories.*789, 456, 'owner', 'repo'/);
+  });
+});
+
+test('R2 creation races resume, unrelated failures propagate, and no public access is enabled', async () => {
+  await provisioningFixture(async ({ invoke, cloud, calls }) => {
+    cloud.bucketCreateError = new Error('Connection lost after R2 create'); cloud.bucketRace = true;
+    await invoke(); await invoke();
+    assert.equal(cloud.buckets.length, 1);
+    assert.equal(calls.filter(call => call.args.slice(0, 3).join(' ') === 'r2 bucket create').length, 1);
+    assert.equal(calls.some(call => call.args.some(arg => /public|domain/.test(arg))), false);
+  });
+  for (const recheckFails of [false, true]) await provisioningFixture(async ({ invoke, cloud, calls, logs }) => {
+    const failure = new Error('R2 permission denied'); cloud.bucketCreateError = failure;
+    if (recheckFails) cloud.bucketRecheckError = new Error('List temporarily unavailable');
+    await assert.rejects(invoke(), error => error === failure);
+    assert.equal(calls.some(call => call.args[0] === 'deploy' || call.args[0] === 'secret'), false);
+    assert.equal(logs.join('\n').includes(credentials.privateKey), false);
+  });
+  await provisioningFixture(async ({ invoke, cloud }) => {
+    const failure = new Error('R2 authentication failed'); cloud.bucketListError = failure;
+    await assert.rejects(invoke(), error => error === failure);
+  });
+});
+
+test('R2 billing prerequisite is actionable and does not purchase or expose credentials', async () => {
+  await provisioningFixture(async ({ invoke, cloud, calls }) => {
+    cloud.bucketCreateError = new Error('Please enable R2 through account billing [code: 10042]');
+    await assert.rejects(invoke(), /Enabling R2 may require account billing setup outside Shrimp/);
+    assert.equal(calls.some(call => call.args[0] === 'secret' || call.args[0] === 'deploy'), false);
+    delete cloud.bucketCreateError;
+    await invoke();
+  });
+});
+
+test('browser admin secret upload follows deployment, remains stable after failure, and hides provider output', async () => {
+  await provisioningFixture(async ({ invoke, options, calls, store, state, logs }) => {
+    const execute = options.execute; let firstToken;
+    options.execute = async (command, args, commandOptions) => {
+      const token = commandOptions.input && JSON.parse(commandOptions.input).BROWSER_ADMIN_TOKEN;
+      if (token) {
+        assert.equal(commandOptions.onOutput, undefined);
+        assert.ok(calls.some(call => call.args[0] === 'deploy'));
+        firstToken = token;
+        throw new Error(`Provider accidentally echoed ${token}`);
+      }
+      return execute(command, args, commandOptions);
+    };
+    await assert.rejects(invoke(), error => {
+      assert.match(error.message, /Could not upload browser administration credentials/);
+      assert.equal(JSON.stringify(error, Object.getOwnPropertyNames(error)).includes(firstToken), false);
+      return true;
+    });
+    assert.equal(await getBrowserAdminToken(store, await deploymentState(store, state.accountId)), firstToken);
+    options.execute = execute;
+    await invoke();
+    const uploads = calls.filter(call => call.input && JSON.parse(call.input).BROWSER_ADMIN_TOKEN);
+    assert.equal(JSON.parse(uploads[0].input).BROWSER_ADMIN_TOKEN, firstToken);
+    assert.equal(logs.join('\n').includes(firstToken), false);
   });
 });
 
@@ -331,7 +429,7 @@ test('infrastructure deploys and passes health before App creation; bootstrap an
       authenticateGitHub: async endpoint => {
         order.push('authenticate'); assert.equal(endpoint, target);
         assert.ok(order.indexOf('health') < order.indexOf('authenticate'));
-        assert.equal(calls.some(call => call.args[0] === 'secret'), false);
+        assert.equal(calls.some(call => call.args[0] === 'secret' && JSON.parse(call.input).GITHUB_APP_ID), false);
         assert.equal((await deploymentState(store, state.accountId)).appId, undefined);
         if (interrupt) throw new Error('Before conversion');
         await store.set({ provider: 'github', credentials: { ...credentials, manifestWebhookUrl: endpoint } });
@@ -351,8 +449,8 @@ test('infrastructure deploys and passes health before App creation; bootstrap an
     assert.equal((await deploymentState(store, state.accountId)).appId, credentials.appId);
     assert.ok(order.indexOf('health') < order.indexOf('authenticate'));
     assert.ok(order.indexOf('authenticate') < order.indexOf('GET /repos/{owner}/{repo}/installation'));
-    assert.ok(order.indexOf('GET /repos/{owner}/{repo}') < order.indexOf('secret bulk'));
-    assert.ok(order.indexOf('secret bulk') < order.indexOf('d1 execute'));
+    assert.ok(order.indexOf('GET /repos/{owner}/{repo}') < order.lastIndexOf('secret bulk'));
+    assert.ok(order.lastIndexOf('secret bulk') < order.indexOf('d1 execute'));
     assert.ok(order.indexOf('d1 execute') < order.indexOf('GET /repos/{owner}/{repo}/labels/{name}'));
     await onboard(store, repository, resumed);
     assert.equal(order.includes('PATCH /app/hook/config'), false);

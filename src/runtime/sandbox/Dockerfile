@@ -35,7 +35,9 @@ ENV SANDBOX_VERSION=0.12.14 \
     PYTHON_POOL_MIN_SIZE=0 \
     JAVASCRIPT_POOL_MIN_SIZE=0 \
     TYPESCRIPT_POOL_MIN_SIZE=0
-EXPOSE 3000
+# 3000 is the Sandbox control plane; the built-in browser fixture uses 8080.
+# Declaring both also permits forwarding in local container development.
+EXPOSE 3000 8080
 # Host commands stay root; agent execution drops to shrimp as hygiene only.
 # GitHub write credentials belong exclusively to a separate publisher instance.
 # Trusted Worker writes the runner and expiring access credentials at runtime.
